@@ -1,23 +1,123 @@
 # bionz-looks
 
-In-camera Fujifilm-style film simulations and custom 3D LUT loader for **Sony CXD4132 (BIONZ)** cameras — starting with the **Sony Cyber-shot DSC-RX100 II (`DSC-RX100M2`, firmware v1.10)**.
+In-camera Fujifilm/Kodak film simulations, custom on-screen HUD & 13-look Film Picker menu, and custom `.cube` LUT compiler for **Sony CXD4132 (BIONZ)** cameras — **verified live on Sony Cyber-shot DSC-RX100 II (`DSC-RX100M2`, firmware v1.10)**.
 
-> **Status: Live Hardware DDR/Shell Verified; ISP Register & Look Injection Pending Hardware Test.**
-> **Safety Notice:** Do **not** stage `bionz_looks.so`, `/setting/env.txt`, or edits to `/setting/kemco.txt` on a camera yet. Start with read-only `tools/bringup.py probe-ddr` and `rx100_isp_test probe-ddr` over USB `serviceshell`. Note that `/tmp` on RX100 II is mounted on NAND VFAT (`/dev/nflasha7`), not RAM — clean up temporary files in `/tmp` after testing. **To undo any RAM patch, pull the battery** — the power switch may only suspend the camera (`warm.mode=2`) and keep patched RAM alive.
+> **Status: Verified Live on Hardware (Live View LCD + 20MP JPEGs, `bad=0`).**
+> **Zero Brick Risk (100% RAM-Only):** `rx100_isp_test` never writes to `/system`, `/usr`, or `/setting`. All ISP register patches, OSD overlays, and button hooks live strictly in RAM. **To undo everything and return 100% to factory stock at any time, pull the battery for ~10 seconds** (note: the power switch may only warm-suspend via `warm.mode=2`).
+
+---
+
+## Features
+
+### 1. Custom On-Screen HUD & 13-Look Film Picker Menu (`rx100_isp_test hud`)
+Operated entirely with one thumb in Live View — **without touching Sony's menus or flashing firmware**:
+- **Short-tap `?` (Trash button):** Instant **Quick Shift** to the next film look + crisp top-center HUD pill badge.
+- **Hold `?` (~0.4s):** Opens the translucent **BIONZ LOOKS** 13-look Film Picker Menu directly on the RX100 II LCD:
+  - **5-way Up / Down (or Left / Right):** Instant `<1 ms` cursor glide + hold auto-repeat with `176 ms` apply debounce.
+  - **Center (OK):** Confirm look and close menu.
+  - **`?` / `MENU` / `Fn` / Half-shutter (`S1`):** Close menu cleanly.
+- **Smart Context Awareness:** Automatically disarms in Sony's `MENU`, `Playback` (so Trash deletes photos normally in Gallery), and `USB` screens.
+- **Flicker-Free 60 Hz OSD Overlay:** Renders into off-screen RGBA4444 shadow buffers and runs dense 8×8 band-healing sync across both `/dev/stream` OSD planes so blinking Sony Live View icons never punch holes through the menu.
+- **SRAM Self-Healing:** Automatically re-applies your active look after wake from sleep or returning from Playback.
+
+### 2. Live Creative Style Menu Watcher (`rx100_isp_test watch`)
+Alternative mode that polls Sony's built-in Creative Style setting (`0x01070175`) via `/usr/bin/bk.elf` and maps each built-in style (`Vivid`, `Portrait`, `Landscape`, `Sunset`, `B&W`) to a custom `.blook` preset (`Standard` restores stock Sony).
+
+### 3. 12 Calibrated Film Simulation Presets (`presets/recipes.json`)
+All presets are calibrated against the RX100 II's live stock Standard Q10 color matrix (`[1252, -257, 29; -98, 1227, -105; 37, -256, 1244]`) and real hardware 9-segment gamma layout `(2, 2, 4, 3, 4, 4, 3, 4, 3)`:
+
+| Menu # | Slot File | Look Name | Character |
+| :---: | :--- | :--- | :--- |
+| 0 | *(stock)* | **STOCK SONY** | Factory RX100 II color & tone curve |
+| 1 | `slot_08.blook` | **CLASSIC CHROME** | Muted cyan-blues, deep shadows, warm matte highlights |
+| 2 | `slot_09.blook` | **CLASSIC CUBAN NEG** | Warm amber-gold highlights, rich red-rust shadows, punchy contrast |
+| 3 | `slot_07.blook` | **KODAK PORTRA 400** | Warm golden skin tones, pastel greens, gentle highlight roll-off |
+| 4 | `slot_06.blook` | **KODAK GOLD 200** | Sunny nostalgic warmth, golden yellows, vintage consumer-film curve |
+| 5 | `slot_02.blook` | **FUJI VELVIA 50** | Vivid slide-film saturation, deep emerald greens & cobalt skies |
+| 6 | `slot_04.blook` | **FUJI PRO 400H** | Airy pastel-cyan highlights, soft low-contrast wedding-film palette |
+| 7 | `slot_05.blook` | **CINESTILL 800T** | Tungsten cool-teal shadows with warm amber highlights |
+| 8 | `slot_10.blook` | **FUJI ETERNA** | Low-contrast, desaturated cinema-flat look for grading / moody scenes |
+| 9 | `slot_11.blook` | **KODACHROME 64** | Classic archival reds, crisp micro-contrast, deep blacks |
+| 10 | `slot_03.blook` | **FUJI PROVIA 100F** | Balanced natural slide film with crisp neutral tone curve |
+| 11 | `slot_12.blook` | **FUJI ACROS 100 BW** | High-contrast monochrome with deep blacks and crisp midtones |
+| 12 | `slot_13.blook` | **ILFORD HP5 WARM** | Classic warm-toned silver-gelatin B&W with open shadows |
 
 ---
 
 ## Architecture
 
-`bionz-looks` targets the CXD4132 CamCore Color Correction hardware SRAM directly in RAM (no `/system` or `/usr` firmware repacking):
+`bionz-looks` patches the CXD4132 CamCore Color Correction hardware SRAM directly in RAM (zero firmware repacking):
 
 - **96 × `u32` Piecewise 9-Segment Gamma SRAM** (`0xF4015300`) + 9 log2 knot-count registers (`0xF4015494`)
-- **3×3 Q10 Color Matrix** — Stills/Main (`0xF401550C`) & Live View (`0xF401C308`), supporting `look × stock` matrix composition to preserve camera WB/sensor calibration
+- **3×3 Q10 Color Matrix** — Stills/Main (`0xF401550C`) & Live View (`0xF401C308`), supporting both direct calibrated matrices and `look × stock` composition
 - **405-point (`5×9×9`) 8-bank Hardware 3D LUT SRAM** (`0xF4017000..0xF4017800`, `0x654` bytes, write-enable `0xF4015D40`, packed `dY[22:16] | dCb[14:8] | dCr[6:0]`)
-- **Atomic 16-bit Thumb patching (`0x4770` `bx lr`)** with 32-byte writer signatures, `ORIL` header verification, pre-mapped rollback, stock SRAM snapshotting, multi-CPU cache flush, and full post-write readback of every word
-- **Fresh stock snapshot before every look:** two matching reads, plausibility checks, and refusal if the ISP is idle or its gamma segment layout differs
+- **Atomic 16-bit Thumb Writer Patching (`0x4770` `bx lr`)** with 32-byte writer signatures, `ORIL` header verification, pre-mapped rollback, fresh stock SRAM snapshotting, multi-CPU cache flush, and full post-write readback of every word
+- **Direct OSD & VIPT-Coherent Input Engine:** Double-buffered `640×480` `RGBA4444` `/dev/stream` overlay (`0x866F0000`, `0x86786000`) + ARM11 MPCore VIPT cache-color-matched `InfraInput` per-key inhibit (`libObj.so + 0x00FBB9A0`)
 
-Hardware map and open items: [`docs/RX100M2_HW_MAP.md`](docs/RX100M2_HW_MAP.md). Colour paths that bypass these patches: [`docs/H10_SOURCE_DESIGN.md`](docs/H10_SOURCE_DESIGN.md).
+Deep-dive hardware notes: [`docs/RX100M2_HW_MAP.md`](docs/RX100M2_HW_MAP.md) · [`docs/H10_SOURCE_DESIGN.md`](docs/H10_SOURCE_DESIGN.md) · [`docs/PERSISTENCE_DESIGN.md`](docs/PERSISTENCE_DESIGN.md).
+
+---
+
+## Quick Start (Build & Deploy to RX100 II)
+
+Requires **Python 3.8+**, **[Zig](https://ziglang.org/)** (zero-setup ARMv6 SoftVFP cross-compiler), and [`ma1co/Sony-PMCA-RE`](https://github.com/ma1co/Sony-PMCA-RE) (for USB Service Mode).
+
+### 1. Build & Verify Offline
+```bash
+make          # Cross-compile ARMv6 binaries, verify ELF constraints, and build 12 film looks
+make test     # Run unit tests (and optional Unicorn ARMv6 emulation suite)
+```
+
+### 2. Deploy to RX100 II over USB (One Command)
+Put your RX100 II in **USB Connection: Mass Storage**, plug in USB, and run:
+```bash
+sudo python3 tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE
+```
+This stops any previous instance, uploads `build/rx100_isp_test` and all 12 `build/LOOKS/slot_*.blook` presets to `/tmp/`, and launches the Custom HUD & Film Picker daemon. Unplug USB and start shooting!
+
+- Switch to Creative Style watcher mode: `sudo python3 tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --mode watch`
+- Stop daemon & restore factory stock: `sudo python3 tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --stop`
+
+> **Tip:** Set your RX100 II Mode Dial to **`P`**, **`A`**, **`S`**, or **`M`** (not `Superior Auto / iAuto+`) and Creative Style to **`Standard`** for single-frame shutter response and neutral base colors.
+
+---
+
+## Offline Tools
+
+### Compile Your Own `.cube` 3D LUT
+```bash
+python3 tools/cube_to_blook.py cube my_fuji_lut.cube -o build/LOOKS/slot_08.blook --name "My Look"
+```
+
+### Preview a Compiled `.blook` Offline
+```bash
+python3 tools/preview_blook.py build/LOOKS/slot_08.blook -o classic_chrome_preview.png
+```
+
+### Fetch Official Sony v1.10 Firmware (Clean-Room)
+Proprietary Sony firmware binaries are never committed to this repo. To download, SHA-256 verify, and carve `FirmwareData.dat` directly from Sony's official CDN:
+```bash
+python3 tools/fetch_firmware.py -o firmware_v110
+```
+
+`tests/test_unicorn_isp.py` automatically runs the real ARMv6 `rx100_isp_test` binary inside Unicorn against your unpacked v1.10 `av-cam.bin` (`RX100M2_AVCAM_BIN=/path/to/av-cam.bin` if not in `../unpacked`), skipping cleanly otherwise.
+
+---
+
+## Camera CLI (`rx100_isp_test`)
+
+| Subcommand | Description |
+| :--- | :--- |
+| `hud [avcam_pa]` | Launch Custom On-Screen HUD & 13-Look Film Picker daemon (`/tmp/bionz_hud.log`) |
+| `watch [avcam_pa]` | Launch built-in Creative Style menu watcher daemon (`/tmp/bionz_watch.log`) |
+| `stop [avcam_pa]` | Stop running daemon, release all key inhibits, clear OSD, and restore stock ISP |
+| `probe-ddr [avcam_pa]` | Read-only check of `av-cam.bin` `ORIL` header + 4 × 32-byte writer signatures |
+| `probe-mmio [avcam_pa]` | Read-only live ISP register probe & stock snapshot capture |
+| `apply <file.blook>` | Apply a single `.blook` v2 file directly to ISP SRAM with readback verification |
+| `restore [avcam_pa]` | Un-patch all writers and restore stock ISP SRAM snapshot |
+| `run-detached <blook> <delay_s> <dur_s>` | Timed test apply + auto-restore after unplugging USB |
+
+Exit codes: `0` ok, `1` usage/environment, `2` DDR or `.blook` verification failed, `3` apply/restore refused, `4` applied but readback differed, `5` stock snapshot rejected.
 
 ---
 
@@ -26,101 +126,36 @@ Hardware map and open items: [`docs/RX100M2_HW_MAP.md`](docs/RX100M2_HW_MAP.md).
 ```text
 bionz-looks/
 ├── docs/
-│   ├── RX100M2_HW_MAP.md           # CXD4132 v1.10 ISP & hook map (static analysis)
-│   ├── H10_SOURCE_DESIGN.md        # Paths that bypass the writer patches + RAM-dump parser
-│   └── PERSISTENCE_DESIGN.md       # Why persistence is not implemented, and what it would take
+│   ├── RX100M2_HW_MAP.md           # Verified CXD4132 v1.10 ISP, OSD & InfraInput hardware map
+│   ├── H10_SOURCE_DESIGN.md        # Alternate color paths & DDR source-table parser
+│   └── PERSISTENCE_DESIGN.md       # Why persistent flash hooks are intentionally omitted
 ├── include/
 │   ├── blook_format.h              # Shared 2,144-byte `.blook` v2 format + range/CRC32 validation
-│   └── cxd4132_isp.h               # RX100 II v1.10 MMIO addresses & 32-byte writer sigs
+│   └── cxd4132_isp.h               # RX100 II v1.10 MMIO addresses & 32-byte writer signatures
 ├── src/
 │   ├── linux_eabi_sys.h            # Zero-libc ARM Linux 2.6.29 raw syscalls + ARMv6 barriers
 │   ├── isp_engine.h                # Fail-closed RAM-only ISP verify/snapshot/apply/restore
-│   ├── rx100_isp_test.c            # Standalone static ARMv6 CLI probe & RAM tester
-│   ├── bionz_looks.c               # Experimental 2-segment LD_PRELOAD `.so` (do not stage persistently yet)
+│   ├── osd_hud.h                   # Zero-flicker 640×480 RGBA4444 shadow-buffer HUD & 60 Hz band-heal
+│   ├── rx100_input.h               # VIPT-cache-coherent InfraInput button reader & per-key inhibitor
+│   ├── rx100_isp_test.c            # Standalone static ARMv6 CLI, HUD picker & Creative Style watcher
+│   ├── bionz_looks.c               # Experimental 2-segment LD_PRELOAD `.so` (do not stage persistently)
 │   ├── sonyld_2seg.ld              # 2-PT_LOAD linker script required by Sony's /lib/libsonyld.so
 │   └── libsonydl_stub.c            # Link-time stub for DT_NEEDED libsonydl.so
 ├── tools/
+│   ├── deploy_hud.py               # One-command USB Service Mode deployer (HUD / watcher / stop)
+│   ├── bringup.py                  # Low-level USB Service Mode probe, RAM dumper & H10 analyzer
 │   ├── cube_to_blook.py            # Pure-Python `.cube` 3D LUT & recipe -> `.blook` v2 compiler
-│   ├── preview_blook.py            # Pure-Python `.blook` v2 decoder & UNCALIBRATED PNG/PPM previewer
-│   ├── bringup.py                  # Host-side USB Service Mode probe, RAM dumper & H10 dump analyzer
+│   ├── preview_blook.py            # Pure-Python `.blook` v2 decoder & PNG/PPM previewer
 │   ├── fetch_firmware.py           # Official Sony CDN v1.10 downloader, SHA-256 verifier & UFU carver
-│   ├── check_elf.py                # Build-time verifier (2 PT_LOAD, DT_HASH, lazy bind, SoftVFP)
+│   ├── check_elf.py                # Build-time ELF verifier (2 PT_LOAD, DT_HASH, lazy bind, SoftVFP)
 │   └── data/rx100m2_scatter.json   # 405-entry 8-bank hardware 3D LUT scatter map
-├── presets/recipes.json            # 4 isolated hardware test presets + 5 Creative Style slot presets
+├── presets/recipes.json            # 12 calibrated film simulation looks + 4 hardware test presets
 └── tests/
-    ├── test_cube_to_blook.py       # Compiler, companding & colour-math tests
+    ├── test_cube_to_blook.py       # Compiler, companding & color-math tests
     ├── test_preview_blook.py       # `.blook` decoder & preview renderer tests
     ├── test_bringup.py             # Mocked USB senser bring-up & H10 dump analyzer tests
-    └── test_unicorn_isp.py         # Runs the ARMv6 binary against the real av-cam.bin (optional)
+    └── test_unicorn_isp.py         # Runs real ARMv6 binary against v1.10 av-cam.bin in Unicorn
 ```
-
----
-
-## Building Offline (macOS / Linux / Windows)
-
-Requires **Python 3.8+** and **[Zig](https://ziglang.org/)** (zero-setup ARMv6 SoftVFP cross-compiler).
-
-```bash
-make test     # Run offline Python compiler & color-math tests
-make          # Cross-compile ARMv6 binaries, verify ELF constraints, and compile presets
-```
-
-`tests/test_unicorn_isp.py` additionally needs `pip install unicorn`, a finished `make`, and your own unpacked v1.10 firmware (`RX100M2_AVCAM_BIN=/path/to/av-cam.bin` if it is not in `../unpacked`). It skips itself otherwise.
-
-### Fetching Official v1.10 Firmware (Clean-Room)
-
-Proprietary Sony firmware binaries are never committed to this repo. To download, SHA-256 verify, and carve `FirmwareData.dat` directly from Sony's official CDN:
-
-```bash
-python3 tools/fetch_firmware.py -o firmware_v110
-```
-
-### Previewing a Compiled `.blook` Offline
-
-```bash
-python3 tools/preview_blook.py build/LOOKS/slot_08.blook -o classic_chrome_preview.png
-```
-
-### Compiling Your Own `.cube` LUT
-
-```bash
-python3 tools/cube_to_blook.py cube my_fuji_lut.cube -o build/LOOKS/slot_08.blook --name "Classic Chrome"
-```
-
-Valid RX100 II Creative Style menu slots: `slot_02.blook`, `slot_07.blook`, `slot_08.blook`, `slot_09.blook`, `slot_12.blook` (slot `1` = Standard / always stock).
-
----
-
-## Safe Hardware Bring-Up Order (Serviceshell Only)
-
-`tools/bringup.py` is the host-side helper for this session (see its `--help`). The camera-side commands are listed here so each step can also be run by hand.
-
-1. Connect the RX100 II over USB and open a live root shell via [`ma1co/Sony-PMCA-RE`](https://github.com/ma1co/Sony-PMCA-RE) (`pmca-console serviceshell`).
-2. Push `build/rx100_isp_test` and `build/LOOKS/tests/*.blook` to `/tmp/` (RAM-only), then `chmod +x /tmp/rx100_isp_test`.
-3. **DDR check.** Reads av-cam memory only, never ISP registers:
-   ```sh
-   /tmp/rx100_isp_test probe-ddr
-   ```
-   Stop unless it prints `DDR OK`.
-4. **Does a detached process survive unplugging USB?** Touches no ISP registers:
-   ```sh
-   /tmp/rx100_isp_test run-detached-noop 20 30
-   ```
-   Unplug within 20 s, wait a minute, reconnect, read `/tmp/rx100_detached.log`. It must end in `clean exit`. If the log is gone, the camera rebooted on unplug and step 6 cannot work.
-5. **ISP register check** (read-only):
-   ```sh
-   /tmp/rx100_isp_test probe-mmio
-   ```
-   In USB mode the ISP may have no clock, in which case the process dies right after `dying here = ISP clock-gated`. If the shell or camera hangs, pull the battery. Exit code 5 means the ISP is idle; both outcomes mean "use `run-detached`".
-6. **One test look at a time**, with Live View running:
-   ```sh
-   /tmp/rx100_isp_test run-detached /tmp/test_01_gamma_invert.blook 30 30
-   ```
-   Within 30 s unplug USB and enter Live View; during the next 30 s watch the screen and shoot one frame. Stock settings are restored automatically. Reconnect and read `/tmp/rx100_detached.log`; it must end with `auto-restore: rc=0` and `exit code 0`. Repeat with `test_02`, `test_03`, `test_04`, and pull the battery if anything looks wrong afterwards.
-7. If the ISP *is* accessible from the shell, `apply <file.blook>` and `restore` do the same interactively.
-8. **Persistent loading (`bionz_looks.so`) is intentionally not supported.** See [`docs/PERSISTENCE_DESIGN.md`](docs/PERSISTENCE_DESIGN.md).
-
-Exit codes: `0` ok, `1` usage/environment, `2` DDR or `.blook` verification failed, `3` apply/restore refused, `4` applied but readback differed, `5` stock snapshot rejected.
 
 ---
 

@@ -97,9 +97,12 @@ Both matrices are fed from the same nine values. Full trace, source-table addres
 
   A 3D LUT compiled with evenly spaced chroma nodes and linear deltas will be wrong for moderately saturated colours. Inferred from firmware maths; confirm on hardware with a saturation ramp. The Y axis is linear (`0, 64, 128, 192, 256`).
 
-## 4. Creative Style Hook (`wrapperCreativeStyle.so`)
+## 4. Creative Style Backup ID & Hook (`bk.elf` / `wrapperCreativeStyle.so`)
 
-- Exported symbol:
+- **Live Backup ID (verified on hardware):** `0x01070175` (`COLOR_MODE_TYPE`), readable via `/usr/bin/bk.elf r 0x01070175`.
+  - Raw byte -> Creative Style mapping (`wrapperCreativeStyle.so`): `0` = Standard (`slot 1`), `1` = Vivid (`slot 2`), `10` = Portrait (`slot 7`), `11` = Landscape (`slot 8`), `12` = Sunset (`slot 9`), `5` = B&W (`slot 12`).
+  - Note: Sony's built-in `Sunset` style injects a heavy upstream orange WB shift before CamCore CC; running custom looks from `Standard` via the Custom On-Screen HUD avoids that cast completely.
+- Exported symbol (`wrapperCreativeStyle.so`):
   ```cpp
   int WrapperCreativeStyle::setCreativeStyle(
       ViewBaseProduct *view_base,
@@ -110,5 +113,29 @@ Both matrices are fed from the same nine values. Full trace, source-table addres
       int sharpness);
   // mangled: _ZN20WrapperCreativeStyle16setCreativeStyleEP15ViewBaseProductNS_22WRAPPER_CREATIVE_STYLEEiiii
   ```
-- Valid RX100 II menu enum values: **`{1, 2, 7, 8, 9, 12}`** (`0` is invalid and returns `-1`; `1` is Standard/stock; `12` is B&W).
-- Custom `.blook` v2 files map to `/mnt/LOOKS/slot_02.blook`, `slot_07.blook`, `slot_08.blook`, `slot_09.blook`, `slot_12.blook`.
+- Valid RX100 II built-in Creative Style menu slots: **`{1, 2, 7, 8, 9, 12}`** (`1` = Standard/stock; `12` = B&W). All 12 presets (`slot_02.blook`..`slot_13.blook`) are selectable directly from the Custom On-Screen HUD & Film Picker Menu (`rx100_isp_test hud`).
+
+## 5. On-Screen Display (OSD) & Hardware Button Map (Verified Live on RX100M2 v1.10)
+
+The RX100 II does not expose `/dev/fb0` or `/dev/input/event*` kernel drivers; both live inside `im.elf` (typically `PID ~429`).
+
+### Double-Buffered OSD Framebuffers (`/dev/stream`)
+- Discovered dynamically from `/proc/<im_pid>/maps` (two `0x96000`-byte `/dev/stream` mappings):
+  - **Plane 0 PA:** `0x866F0000` (`640 x 480`, 16-bpp `RGBA4444`, `614,400` bytes)
+  - **Plane 1 PA:** `0x86786000` (`640 x 480`, 16-bpp `RGBA4444`, `614,400` bytes)
+- **Pixel format:** `R[15:12] | G[11:8] | B[7:4] | A[3:0]` (`0x0000` = fully transparent, shows Live View underneath).
+- **Zero-flicker rendering:** `src/osd_hud.h` renders into off-screen shadow buffers (`g_menu_buf`, `g_pill_buf`), blits via 32-bit word stores to both planes, and runs a 60 Hz 8×8-grid band-healing sync (`osd_sync_rect_bands`) to overwrite any blinking Sony Live View icon inside the menu/pill rectangle without flicker.
+
+### Hardware Buttons (`InfraInput` Singleton in `libObj.so`)
+- **Singleton pointer:** `libObj.so_base + 0x00FBB9A0` -> `InfraInput*`
+  - `+0x18`: `desc_arr` (`0x30`-byte entries, `key_code` at `+0x08`)
+  - `+0x1C`: `num_keys` (`485`)
+  - `+0x24`: `state_arr` (`0x24`-byte entries, live `status` at `+0x08`, per-key `inhibit` byte at `+0x20`)
+  - `+0x44`: `uint8_t ilog_play` — **must stay `0`** (`InfraInput::RecvThread @ 0x16d6ee` drops all physical button packets *before* updating `state_arr` when non-zero!).
+- **Per-key UI suppression (`InfraInput::EventThread @ 0x16cc52 -> 0x16cd64`):** `EventThread` unconditionally writes `state_arr[i].status` *first*, then checks `state_arr[i].inhibit` (`+0x20`) and suppresses Sony's UI callbacks when non-zero.
+- **ARM11 MPCore VIPT cache coherence:** `im.elf` runs on a 3-core ARM11 MPCore with a 32 KB 4-way VIPT L1 cache (`8 KB`/way = 2 page colors, `va & 0x3000`). To guarantee writes to `state_arr[i].inhibit` are immediately visible to `im.elf`, `src/rx100_input.h` reserves a 32 KB VA window and maps each `/dev/mem` page with `MAP_FIXED` at the exact same `(our_va & 0x3000) == (im_va & 0x3000)` color.
+- **Verified physical key codes:**
+  - `0x000001F8` `KEY_TACT_DELETE` (`?` / Trash button)
+  - `0x000070C3` `KEY_TACT_5WAY_ALL` (5-way D-Pad + Center bitmask: `UP=0x0101`, `DOWN=0x0202`, `RIGHT=0x0404`, `LEFT=0x0808`, `CENTER=0x1010`)
+  - `0x00007095` `KEY_TACT_FN` (`Fn`), `0x000001AB` `KEY_TACT_MENU` (`MENU`), `0x000001F7` `KEY_TACT_PLAY` (`Play`), `0x000001F1` `KEY_RELEASE_LOCK` (`S1` half-shutter), `0x000000A7` `KEY_RELEASE_CAP` (`S2` shutter)
+  - Individual fallbacks & rear wheel: `0x0003` (`UP`), `0x0030` (`DOWN`), `0x0015` (`LEFT`), `0x01AF` (`RIGHT`), `0x01AC` (`ENTER`), `0x01F9` (`DISP`), `0x10000016` (`KEY_OTHER_WHEEL`)

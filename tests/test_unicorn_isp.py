@@ -50,7 +50,7 @@ GAMMA, SEGS, WEN = 0xF4015300, 0xF4015494, 0xF4015D40
 MAIN, LV = 0xF401550C, 0xF401C308
 BANKS = [(0xF4017000, 75), (0xF4017200, 60), (0xF4017300, 60), (0xF4017400, 48),
          (0xF4017500, 50), (0xF4017600, 40), (0xF4017700, 40), (0xF4017800, 32)]
-MMIO_PAGES = (0xF4015000, 0xF4017000, 0xF401C000)
+MMIO_PAGES = (0xF4000000, 0xF4015000, 0xF4017000, 0xF401C000)
 
 FW_GAMMA, FW_MAIN, FW_LV, FW_LUT = 0xC3785F94, 0xC35795F4, 0xC3578388, 0xC34A2DF8
 FW_WRITERS = (FW_GAMMA, FW_MAIN, FW_LV, FW_LUT)
@@ -185,6 +185,9 @@ class Camera:
         self.firmware(FW_LV, self.scratch(0x1500, struct.pack("<9h", *m)))
 
     def sony_write_lut(self, lut=STOCK_LUT):
+        ctrl = bytearray(18)
+        ctrl[0], ctrl[12], ctrl[14] = 1, 0x20, 0
+        self.firmware(0xC34A2D8C, self.scratch(0x1680, bytes(ctrl)))
         t = self.scratch(0x2000, struct.pack("<405I", *lut))
         self.firmware(FW_LUT, self.scratch(0x1600, struct.pack("<2I", 0, t)))
 
@@ -479,7 +482,8 @@ class TestProbe(IspCase):
         self.assertEqual(struct.unpack_from("<96I", snap, 44), tuple(STOCK_GAMMA))
         self.assertEqual(struct.unpack_from("<9i", snap, 428), tuple(STOCK_MATRIX))
         self.assertEqual(struct.unpack_from("<9h", snap, 488), tuple(STOCK_MATRIX))
-        self.assertEqual(struct.unpack_from("<405I", snap, 508), tuple(STOCK_LUT))
+        self.assertEqual(struct.unpack_from("<4I", snap, 508), (1, 0x20, 0, 0))
+        self.assertEqual(struct.unpack_from("<405I", snap, 524), tuple(STOCK_LUT))
 
     def test_mmio_rejects_idle_isp(self):
         for pa, n in ((GAMMA, 96), (SEGS, 9), (MAIN, 9)):
@@ -543,14 +547,17 @@ class TestApplyRestore(IspCase):
                 self.assertEqual(self.cam.mmio_dump(), self.expect(look))
                 self.assertEqual(self.cam.rd(WEN), [0])
                 if name == LUT_BLK:
-                    self.assertEqual([v for pa, v in r.mmio_writes if pa == WEN], [1, 0])
+                    self.assertEqual([v for pa, v in r.mmio_writes if pa == WEN], [1, 0, 1, 0])
 
-                # Exactly one halfword of av-cam changed, and it is that block's writer
-                ram = self.cam.avcam_ram()
-                off = FW_WRITERS[idx] - AVCAM_VA
-                self.assertEqual(ram[off:off + 2], b"\x70\x47")
-                self.assertEqual(ram[:off], self.cam.image[:off])
-                self.assertEqual(ram[off + 2:], self.cam.image[off + 2:])
+                # Exactly the expected writer halfword(s) of av-cam changed
+                ram = bytearray(self.cam.avcam_ram())
+                offs = [FW_WRITERS[idx] - AVCAM_VA]
+                if name == LUT_BLK:
+                    offs.append(0xC34A2D8C - AVCAM_VA)
+                for off in offs:
+                    self.assertEqual(ram[off:off + 2], b"\x70\x47")
+                    ram[off:off + 2] = self.cam.image[off:off + 2]
+                self.assertEqual(bytes(ram), self.cam.image)
 
                 r = self.cam.run("restore")
                 self.assertEqual(r.code, 0, r.out)

@@ -37,6 +37,7 @@ struct isp_snapshot {
     int32_t  matrix_main[9];   /* raw 0xF401550C.. words; decode with isp_decode_main() */
     uint32_t matrix_lv_raw[6]; /* raw 0xF401C308..0xF401C31C */
     int16_t  matrix_lv[9];     /* unpacked 13-bit signed */
+    uint32_t lut3d_ctrl[4];    /* 0xF4015D00 (en), +0x30 (gain), +0x34 (mode), +0x38 (bypass) */
     uint32_t lut3d[BLOOK_LUT3D_COUNT];
 };
 
@@ -242,12 +243,14 @@ static inline const char *isp_strerror(int rc) {
 
 /* All MMIO regions the engine uses. Map first, touch later. */
 struct isp_mmio {
-    struct devmem_region gam, segs, mat, lv, wen, banks[8];
+    struct devmem_region gam, segs, mat, lv, lut_clk, lut_ctrl, wen, banks[8];
 };
 
 static inline void isp_mmio_unmap(struct isp_mmio *m) {
     for (int b = 0; b < 8; b++) devmem_close_region(&m->banks[b]);
     devmem_close_region(&m->wen);
+    devmem_close_region(&m->lut_ctrl);
+    devmem_close_region(&m->lut_clk);
     devmem_close_region(&m->lv);
     devmem_close_region(&m->mat);
     devmem_close_region(&m->segs);
@@ -266,6 +269,8 @@ static inline int isp_mmio_map(int fd, uint32_t blocks, int writable, struct isp
     devmem_clear_region(&m->segs);
     devmem_clear_region(&m->mat);
     devmem_clear_region(&m->lv);
+    devmem_clear_region(&m->lut_clk);
+    devmem_clear_region(&m->lut_ctrl);
     devmem_clear_region(&m->wen);
     for (int b = 0; b < 8; b++) devmem_clear_region(&m->banks[b]);
 
@@ -281,6 +286,10 @@ static inline int isp_mmio_map(int fd, uint32_t blocks, int writable, struct isp
         bad |= devmem_open_region(fd, CXD4132_MAT_LV_BASE_PA, 0x40u, writable, &m->lv);
     }
     if (blocks & (1u << ISP_BLK_LUT)) {
+        if (writable) {
+            bad |= devmem_open_region(fd, CXD4132_LUT3D_CLK_PA, 4u, 1, &m->lut_clk);
+        }
+        bad |= devmem_open_region(fd, CXD4132_LUT3D_CTRL_PA, 0x40u, writable, &m->lut_ctrl);
         bad |= devmem_open_region(fd, CXD4132_LUT3D_WEN_PA, 4u, writable, &m->wen);
         for (int b = 0; b < 8; b++) {
             bad |= devmem_open_region(fd, CXD4132_LUT3D_BANKS[b].phys_addr,
@@ -388,6 +397,12 @@ static inline void isp_read_mmio(const struct isp_mmio *m, struct isp_snapshot *
         snap->matrix_lv[row * 3 + 2] = sign_extend_13(v1 >> 16);
     }
 
+    const volatile uint32_t *lc = (const volatile uint32_t *)m->lut_ctrl.ptr;
+    snap->lut3d_ctrl[0] = lc[0];   /* 0xF4015D00: master enable */
+    snap->lut3d_ctrl[1] = lc[12];  /* 0xF4015D30: gain/strength (0x20 = 100%) */
+    snap->lut3d_ctrl[2] = lc[13];  /* 0xF4015D34: mode */
+    snap->lut3d_ctrl[3] = lc[14];  /* 0xF4015D38: bypass (0 = active, 1 = bypass) */
+
     for (int b = 0; b < 8; b++) {
         const volatile uint32_t *bk = (const volatile uint32_t *)m->banks[b].ptr;
         uint32_t woff = CXD4132_LUT3D_BANKS[b].word_offset;
@@ -401,6 +416,7 @@ static inline int isp_snapshot_equal(const struct isp_snapshot *a, const struct 
     for (uint32_t i = 0; i < BLOOK_GAMMA_COUNT; i++)     if (a->gamma[i] != b->gamma[i]) return 0;
     for (uint32_t i = 0; i < 9u; i++)                    if (a->matrix_main[i] != b->matrix_main[i]) return 0;
     for (uint32_t i = 0; i < 6u; i++)                    if (a->matrix_lv_raw[i] != b->matrix_lv_raw[i]) return 0;
+    for (uint32_t i = 0; i < 4u; i++)                    if (a->lut3d_ctrl[i] != b->lut3d_ctrl[i]) return 0;
     for (uint32_t i = 0; i < BLOOK_LUT3D_COUNT; i++)     if (a->lut3d[i] != b->lut3d[i]) return 0;
     return 1;
 }
@@ -433,12 +449,15 @@ static inline int isp_read_settled(int fd, struct isp_snapshot *snap, struct isp
     return rc;
 }
 
-/* Map all 4 writer prologues, verify ORIL + signatures. On failure nothing stays mapped. */
+/* Map all 4 writer prologues + 3D LUT ctrl writer, verify ORIL + signatures. */
 static inline int isp_map_writers(int fd, uint32_t avcam_pa, int writable,
-                                  struct devmem_region rw[ISP_BLK_COUNT], uint32_t *out_patched) {
+                                  struct devmem_region rw[ISP_BLK_COUNT],
+                                  struct devmem_region *lut_ctrl_rw,
+                                  uint32_t *out_patched) {
     int rc = ISP_OK;
     *out_patched = 0;
     for (int i = 0; i < ISP_BLK_COUNT; i++) devmem_clear_region(&rw[i]);
+    devmem_clear_region(lut_ctrl_rw);
     if (!avcam_pa_in_bounds(avcam_pa)) return ISP_ERR_PA;
     if (isp_verify_oril(fd, avcam_pa) != 0) return ISP_ERR_ORIL;
     for (int i = 0; i < ISP_BLK_COUNT && rc == ISP_OK; i++) {
@@ -450,7 +469,17 @@ static inline int isp_map_writers(int fd, uint32_t avcam_pa, int writable,
         if (st < 0) rc = ISP_ERR_SIG;
         else if (st == 1) *out_patched |= 1u << i;
     }
+    if (rc == ISP_OK) {
+        if (devmem_open_region(fd, avcam_pa + RX100M2_OFF_LUT3D_CTRL_WRITER, WRITER_SIG_LEN, writable, lut_ctrl_rw) != 0) {
+            rc = ISP_ERR_MAP_DDR;
+        } else {
+            int st = check_writer_sig32(lut_ctrl_rw->ptr, SIG_LUT3D_CTRL_WRITER);
+            if (st < 0) rc = ISP_ERR_SIG;
+            else if (st == 1) *out_patched |= 1u << ISP_BLK_LUT;
+        }
+    }
     if (rc != ISP_OK) {
+        devmem_close_region(lut_ctrl_rw);
         for (int i = 0; i < ISP_BLK_COUNT; i++) devmem_close_region(&rw[i]);
     }
     return rc;
@@ -466,8 +495,22 @@ static inline void isp_pack_lv(const int16_t m[9], const volatile uint32_t *lv, 
     }
 }
 
-static inline void isp_write_lut(const struct isp_mmio *m, const uint32_t *lut) {
+static inline void isp_write_lut(const struct isp_mmio *m, const uint32_t *lut,
+                                 int enable_block, const uint32_t *restore_ctrl) {
+    volatile uint32_t *lc  = (volatile uint32_t *)m->lut_ctrl.ptr;
     volatile uint32_t *wen = (volatile uint32_t *)m->wen.ptr;
+
+    if (enable_block) {
+        /* Exact hardware enable sequence from 0xC34A2D8C / 0xC36F5D60 */
+        if (m->lut_clk.ptr) *(volatile uint32_t *)m->lut_clk.ptr = 4u;
+        armv6_dsb();
+        lc[0]  = 1u;    /* 0xF4015D00: 3D LUT master enable */
+        lc[12] = 0x20u; /* 0xF4015D30: 100% strength/gain (32) */
+        lc[13] = 0u;    /* 0xF4015D34: mode */
+        lc[14] = 0u;    /* 0xF4015D38: bypass off */
+        armv6_dsb();
+    }
+
     *wen = 1u;
     armv6_dsb();
     for (int b = 0; b < 8; b++) {
@@ -479,6 +522,14 @@ static inline void isp_write_lut(const struct isp_mmio *m, const uint32_t *lut) 
     armv6_dsb();
     *wen = 0u;
     armv6_dsb();
+
+    if (!enable_block && restore_ctrl) {
+        lc[0]  = restore_ctrl[0];
+        lc[12] = restore_ctrl[1];
+        lc[13] = restore_ctrl[2];
+        lc[14] = restore_ctrl[3];
+        armv6_dsb();
+    }
 }
 
 /*
@@ -492,9 +543,9 @@ static inline int isp_restore_stock(uint32_t avcam_pa, const struct isp_snapshot
     int fd = (int)sys_open("/dev/mem", SYS_O_RDWR | SYS_O_SYNC, 0);
     if (fd < 0) return ISP_ERR_DEVMEM;
 
-    struct devmem_region rw[ISP_BLK_COUNT];
+    struct devmem_region rw[ISP_BLK_COUNT], lut_ctrl_rw;
     uint32_t patched = 0;
-    int rc = isp_map_writers(fd, avcam_pa, 1, rw, &patched);
+    int rc = isp_map_writers(fd, avcam_pa, 1, rw, &lut_ctrl_rw, &patched);
     if (rc != ISP_OK) {
         sys_close(fd);
         return rc;
@@ -503,6 +554,8 @@ static inline int isp_restore_stock(uint32_t avcam_pa, const struct isp_snapshot
         if (set_writer_patched(rw[i].ptr, isp_writer_sig(i), 0) != 0) rc = ISP_ERR_PATCH;
         devmem_close_region(&rw[i]);
     }
+    if (set_writer_patched(lut_ctrl_rw.ptr, SIG_LUT3D_CTRL_WRITER, 0) != 0) rc = ISP_ERR_PATCH;
+    devmem_close_region(&lut_ctrl_rw);
 
     if (patched != 0u && snap && snap->magic == SNAP_MAGIC && snap->valid) {
         struct isp_mmio m;
@@ -525,7 +578,7 @@ static inline int isp_restore_stock(uint32_t avcam_pa, const struct isp_snapshot
                 volatile uint32_t *lv = (volatile uint32_t *)m.lv.ptr;
                 for (uint32_t i = 0; i < 6u; i++) lv[2u + i] = snap->matrix_lv_raw[i];
             }
-            if (m.wen.ptr) isp_write_lut(&m, snap->lut3d);
+            if (m.wen.ptr) isp_write_lut(&m, snap->lut3d, 0, snap->lut3d_ctrl);
             armv6_dsb();
             isp_mmio_unmap(&m);
         }
@@ -548,13 +601,14 @@ static inline int isp_take_stock_snapshot(uint32_t avcam_pa, struct isp_snapshot
     int rc;
     int fd = -1;
     uint32_t patched = 0;
-    struct devmem_region rw[ISP_BLK_COUNT];
+    struct devmem_region rw[ISP_BLK_COUNT], lut_ctrl_rw;
 
     if (!avcam_pa_in_bounds(avcam_pa)) { rc = ISP_ERR_PA; goto fail; }
     fd = (int)sys_open("/dev/mem", SYS_O_RDONLY | SYS_O_SYNC, 0);
     if (fd < 0) { rc = ISP_ERR_DEVMEM; goto fail; }
-    rc = isp_map_writers(fd, avcam_pa, 0, rw, &patched);
+    rc = isp_map_writers(fd, avcam_pa, 0, rw, &lut_ctrl_rw, &patched);
     if (rc != ISP_OK) goto fail;
+    devmem_close_region(&lut_ctrl_rw);
     for (int i = 0; i < ISP_BLK_COUNT; i++) devmem_close_region(&rw[i]);
 
     if (patched != 0u) {
@@ -647,12 +701,12 @@ static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
     int fd = (int)sys_open("/dev/mem", SYS_O_RDWR | SYS_O_SYNC, 0);
     if (fd < 0) return ISP_ERR_DEVMEM;
 
-    struct devmem_region rw[ISP_BLK_COUNT];
+    struct devmem_region rw[ISP_BLK_COUNT], lut_ctrl_rw;
     struct isp_mmio m;
     uint32_t already = 0;
     uint32_t lv_want[6];
     for (int i = 0; i < 6; i++) lv_want[i] = 0;
-    int rc = isp_map_writers(fd, avcam_pa, 1, rw, &already);
+    int rc = isp_map_writers(fd, avcam_pa, 1, rw, &lut_ctrl_rw, &already);
     if (rc != ISP_OK) {
         sys_close(fd);
         return rc;
@@ -678,6 +732,14 @@ static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
             goto out_mmio;
         }
     }
+    if (blocks & (1u << ISP_BLK_LUT)) {
+        if (set_writer_patched(lut_ctrl_rw.ptr, SIG_LUT3D_CTRL_WRITER, 1) != 0) {
+            for (int j = 0; j < ISP_BLK_COUNT; j++) (void)set_writer_patched(rw[j].ptr, isp_writer_sig(j), 0);
+            (void)set_writer_patched(lut_ctrl_rw.ptr, SIG_LUT3D_CTRL_WRITER, 0);
+            rc = ISP_ERR_PATCH;
+            goto out_mmio;
+        }
+    }
 
     /* 2. Write SRAM */
     if (m.gam.ptr) {
@@ -694,7 +756,7 @@ static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
         for (uint32_t i = 0; i < 6u; i++) lv[2u + i] = lv_want[i];
     }
     armv6_dsb();
-    if (m.wen.ptr) isp_write_lut(&m, blk->lut3d);
+    if (m.wen.ptr) isp_write_lut(&m, blk->lut3d, 1, 0);
 
     /* 3. Settle, then compare every word (masked to the bits this block owns) */
     sys_sleep_ms(60u);
@@ -718,6 +780,9 @@ static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
         }
     }
     if (m.wen.ptr) {
+        volatile uint32_t *wen = (volatile uint32_t *)m.wen.ptr;
+        *wen = 1u;
+        armv6_dsb();
         for (int b = 0; b < 8; b++) {
             const volatile uint32_t *bk = (const volatile uint32_t *)m.banks[b].ptr;
             uint32_t woff = CXD4132_LUT3D_BANKS[b].word_offset;
@@ -726,11 +791,14 @@ static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
                 isp_rb_check(rb, ISP_BLK_LUT, woff + i, blk->lut3d[woff + i], bk[i] & 0x007F7F7Fu);
             }
         }
+        *wen = 0u;
+        armv6_dsb();
     }
 
 out_mmio:
     isp_mmio_unmap(&m);
 out_writers:
+    devmem_close_region(&lut_ctrl_rw);
     for (int i = 0; i < ISP_BLK_COUNT; i++) devmem_close_region(&rw[i]);
     sys_close(fd);
     return rc;

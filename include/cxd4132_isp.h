@@ -36,7 +36,9 @@
 /* Live View / Monitor 3x3 Color Matrix: packed 13-bit signed across +0x1C308..+0x1C31C */
 #define CXD4132_MAT_LV_BASE_PA    0xF401C300u
 
-/* 3D LUT status registers (0xF4015D00..28) and write enable (0xF4015D40) */
+/* 3D LUT clock enable (0xF4000140=4), control/enable regs (0xF4015D00..44) and WEN (0xF4015D40) */
+#define CXD4132_LUT3D_CLK_PA      0xF4000140u /* Write 4 to enable 3D LUT block clock (0xC34A2DA4) */
+#define CXD4132_LUT3D_CTRL_PA     0xF4015D00u /* [0]=en, [12]=gain(0x20), [13]=mode, [14]=bypass */
 #define CXD4132_LUT3D_STAT_PA     0xF4015D00u
 #define CXD4132_LUT3D_WEN_PA      0xF4015D40u
 
@@ -62,6 +64,7 @@ static const struct cxd4132_lut_bank CXD4132_LUT3D_BANKS[8] = {
 #define RX100M2_OFF_GAMMA_WRITER       0x00344F94u /* VA 0xC3785F94 */
 #define RX100M2_OFF_MAT_MAIN_WRITER    0x001385F4u /* VA 0xC35795F4 */
 #define RX100M2_OFF_MAT_LV_WRITER      0x00137388u /* VA 0xC3578388 */
+#define RX100M2_OFF_LUT3D_CTRL_WRITER  0x00061D8Cu /* VA 0xC34A2D8C */
 #define RX100M2_OFF_LUT3D_WRITER       0x00061DF8u /* VA 0xC34A2DF8 */
 
 /* Atomic 16-bit Thumb `bx lr` instruction (little-endian 0x70 0x47 -> 0x4770) */
@@ -89,6 +92,13 @@ static const uint8_t SIG_MAT_LV_WRITER[WRITER_SIG_LEN] = {
     0x9e, 0x4a, 0xe4, 0x04, 0x13, 0x40, 0xe4, 0x08,
     0x23, 0x43, 0x8b, 0x60, 0x8b, 0x68, 0x44, 0x88,
     0x5b, 0x0b, 0xe4, 0x04, 0x5b, 0x03, 0xe4, 0x0c,
+};
+
+static const uint8_t SIG_LUT3D_CTRL_WRITER[WRITER_SIG_LEN] = {
+    0x01, 0x78, 0x01, 0x29, 0x08, 0xd0, 0x01, 0x7a,
+    0x01, 0x29, 0x05, 0xd0, 0x41, 0x7a, 0x01, 0x29,
+    0x02, 0xd0, 0x81, 0x7a, 0x01, 0x29, 0x02, 0xd1,
+    0x3e, 0x4a, 0x04, 0x21, 0x11, 0x60, 0x3e, 0x49,
 };
 
 static const uint8_t SIG_LUT3D_WRITER[WRITER_SIG_LEN] = {

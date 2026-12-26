@@ -20,7 +20,7 @@ $(BUILD_DIR)/libsonydl.so: src/libsonydl_stub.c | $(BUILD_DIR)
 	  -Wl,-soname,libsonydl.so -Wl,--build-id=none -o $@ $<
 
 # Zero-libc static ARMv6 SoftVFP binary for Linux 2.6.29 (pmca-console serviceshell testing)
-$(BUILD_DIR)/rx100_isp_test: src/rx100_isp_test.c src/isp_engine.h src/linux_eabi_sys.h include/blook_format.h include/cxd4132_isp.h | $(BUILD_DIR)
+$(BUILD_DIR)/rx100_isp_test: src/rx100_isp_test.c src/isp_engine.h src/osd_hud.h src/rx100_input.h src/linux_eabi_sys.h include/blook_format.h include/cxd4132_isp.h | $(BUILD_DIR)
 	$(ZIG) cc -target $(ARM_TGT) -mcpu=$(ARM_CPU) $(CFLAGS) -nostdlib -static -Wl,--build-id=none -o $@ src/rx100_isp_test.c
 
 # Zero-libc LD_PRELOAD shared object: 2 PT_LOAD (RX+RW), SysV DT_HASH, lazy binding, DT_NEEDED libsonydl.so

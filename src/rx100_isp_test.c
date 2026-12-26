@@ -17,12 +17,15 @@
 
 #include <stdint.h>
 #include "isp_engine.h"
+#include "osd_hud.h"
+#include "rx100_input.h"
 
 #define STOCK_SNAP_PATH   "/tmp/rx100_stock_isp.bin"
 #define STOCK_STD_PATH    "/tmp/rx100_stock_std.bin"
 #define DETACHED_LOG_PATH "/tmp/rx100_detached.log"
 #define WATCH_LOG_PATH    "/tmp/bionz_watch.log"
 #define WATCH_PID_PATH    "/tmp/bionz_watch.pid"
+#define HUD_LOG_PATH      "/tmp/bionz_hud.log"
 #define MAX_DETACHED_S    3600u
 
 static const char *const BLOCK_NAMES[ISP_BLK_COUNT] = {
@@ -531,7 +534,328 @@ static void write_watch_pid(uint32_t pid) {
 static int do_stop(uint32_t pa) {
     kill_existing_watch();
     write_watch_pid(0u);
+    /* Ensure no key inhibit flags stay set if stopping hud */
+    struct rx100_input_ctx inp;
+    if (rx100_input_open(&inp) == 0) {
+        rx100_input_release_all(&inp);
+        struct osd_ctx osd;
+        if (osd_open(&osd, inp.fb_pa[0], inp.fb_pa[1]) == 0) {
+            if (osd.fb[0][0] == COL_TRANSPARENT) {
+                osd_clear_menu(&osd);
+                osd_clear_pill(&osd);
+            }
+            osd_close(&osd);
+        }
+        rx100_input_close(&inp);
+    }
     return do_restore(pa);
+}
+
+/* Ordered Film Picker Menu entries (index 0 = Stock Sony; 1..12 = slot_XX.blook) */
+#define HUD_LOOK_COUNT 13
+static const uint8_t HUD_LOOK_SLOTS[HUD_LOOK_COUNT] = {
+    0, 8, 9, 7, 6, 2, 4, 5, 10, 11, 3, 12, 13
+};
+static const char *const HUD_LOOK_NAMES[HUD_LOOK_COUNT] = {
+    "STOCK SONY",
+    "CLASSIC CHROME",
+    "CLASSIC CUBAN NEG",
+    "KODAK PORTRA 400",
+    "KODAK GOLD 200",
+    "FUJI VELVIA 50",
+    "FUJI PRO 400H",
+    "CINESTILL 800T",
+    "FUJI ETERNA",
+    "KODACHROME 64",
+    "FUJI PROVIA 100F",
+    "FUJI ACROS 100 BW",
+    "ILFORD HP5 WARM"
+};
+
+static int hud_apply_index(int log, uint32_t pa, int idx,
+                           int *out_custom, uint32_t *out_g0, uint32_t *out_m0) {
+    if (idx <= 0 || idx >= HUD_LOOK_COUNT) {
+        struct isp_snapshot snap;
+        const struct isp_snapshot *sp = (load_best_stock_snap(&snap) == 0) ? &snap : 0;
+        int rc = isp_restore_stock(pa, sp);
+        *out_custom = 0;
+        tiny_puts_fd(log, "apply 0 -> STOCK SONY rc=");
+        if (rc < 0) tiny_puts_fd(log, "-");
+        tiny_putdec_fd(log, (uint32_t)(rc < 0 ? -rc : rc));
+        tiny_puts_fd(log, "\n");
+        return rc;
+    }
+    int slot = HUD_LOOK_SLOTS[idx];
+    struct blook_v2 blk;
+    const char *src = 0;
+    if (load_slot_blook(slot, &blk, &src) != 0) {
+        tiny_puts_fd(log, "missing .blook for slot ");
+        tiny_putdec_fd(log, (uint32_t)slot);
+        tiny_puts_fd(log, "\n");
+        return ISP_ERR_BLOOK;
+    }
+    struct isp_snapshot snap, scratch;
+    (void)load_best_stock_snap(&snap);
+    int rc = isp_take_stock_snapshot(pa, &snap, &scratch, 0u);
+    struct isp_readback rb;
+    rb.bad_words = 0;
+    if (rc == ISP_OK) {
+        (void)save_snapshot_file(STOCK_SNAP_PATH, &snap);
+        rc = isp_apply_blook(pa, &blk, &snap, &rb);
+    }
+    if (rc == ISP_OK) {
+        *out_custom = 1;
+        (void)read_isp_sentinels(out_g0, out_m0);
+        tiny_puts_fd(log, "apply ");
+        tiny_putdec_fd(log, (uint32_t)idx);
+        tiny_puts_fd(log, " -> ");
+        tiny_puts_fd(log, HUD_LOOK_NAMES[idx]);
+        tiny_puts_fd(log, " (");
+        tiny_puts_fd(log, src);
+        tiny_puts_fd(log, ", bad=");
+        tiny_putdec_fd(log, rb.bad_words);
+        tiny_puts_fd(log, ")\n");
+    } else {
+        tiny_puts_fd(log, "apply failed: ");
+        tiny_puts_fd(log, isp_strerror(rc));
+        tiny_puts_fd(log, "\n");
+    }
+    return rc;
+}
+
+static int do_hud(uint32_t pa) {
+    int states[ISP_BLK_COUNT];
+    int code = do_probe_ddr(1, pa, states);
+    if (code != 0) return code;
+
+    /* Preflight input + OSD discovery in foreground so errors report immediately */
+    struct rx100_input_ctx pre_inp;
+    int irc = rx100_input_open(&pre_inp);
+    if (irc != 0) {
+        tiny_puts_fd(2, "ERROR: InfraInput discovery failed rc=");
+        tiny_putdec_fd(2, (uint32_t)(-irc));
+        tiny_puts_fd(2, "\n");
+        return 1;
+    }
+    uint32_t fb0_pa = pre_inp.fb_pa[0] ? pre_inp.fb_pa[0] : OSD_DEF_FB0_PA;
+    uint32_t fb1_pa = pre_inp.fb_pa[1] ? pre_inp.fb_pa[1] : OSD_DEF_FB1_PA;
+    tiny_puts_fd(1, "  im.elf PID="); tiny_putdec_fd(1, pre_inp.im_pid);
+    tiny_puts_fd(1, " libObj="); tiny_puthex_fd(1, pre_inp.libobj_base);
+    tiny_puts_fd(1, " OSD="); tiny_puthex_fd(1, fb0_pa);
+    tiny_puts_fd(1, ","); tiny_puthex_fd(1, fb1_pa);
+    tiny_puts_fd(1, "\n");
+    rx100_input_close(&pre_inp);
+
+    kill_existing_watch();
+
+    int log = (int)sys_open(HUD_LOG_PATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, 0644);
+    if (log < 0) {
+        tiny_puts_fd(2, "ERROR: cannot create " HUD_LOG_PATH "\n");
+        return 1;
+    }
+    sys_close(log);
+
+    long pid = sys_fork();
+    if (pid < 0) {
+        tiny_puts_fd(2, "ERROR: fork failed\n");
+        return 1;
+    }
+    if (pid > 0) {
+        tiny_puts_fd(1, "Started Custom HUD & Film Picker PID ");
+        tiny_putdec_fd(1, (uint32_t)pid);
+        tiny_puts_fd(1, "; log: " HUD_LOG_PATH "\n");
+        return 0;
+    }
+
+    (void)sys_setsid();
+    uint32_t mypid = (uint32_t)sys_getpid();
+    write_watch_pid(mypid);
+    int devnull = (int)sys_open("/dev/null", SYS_O_RDWR, 0);
+    if (devnull >= 0) {
+        (void)sys_dup2(devnull, 0);
+        (void)sys_dup2(devnull, 1);
+        (void)sys_dup2(devnull, 2);
+        if (devnull > 2) sys_close(devnull);
+    } else {
+        sys_close(0); sys_close(1); sys_close(2);
+    }
+
+    log = (int)sys_open(HUD_LOG_PATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND, 0644);
+    if (log < 0) sys_exit_group(1);
+
+    struct rx100_input_ctx inp;
+    struct osd_ctx osd;
+    if (rx100_input_open(&inp) != 0 || osd_open(&osd, fb0_pa, fb1_pa) != 0) {
+        tiny_puts_fd(log, "FATAL: failed to open input or OSD in child\n");
+        sys_close(log);
+        return 1;
+    }
+
+    tiny_puts_fd(log, "hud start pid=");
+    tiny_putdec_fd(log, mypid);
+    tiny_puts_fd(log, " fb0="); tiny_puthex_fd(log, fb0_pa);
+    tiny_puts_fd(log, " fb1="); tiny_puthex_fd(log, fb1_pa);
+    tiny_puts_fd(log, "\n");
+
+    int menu_open = 0;
+    int in_playback = 0;
+    int active_idx = 0;
+    int cursor = 1; /* start highlighted on Classic Chrome */
+    int active_custom = 0;
+    uint32_t active_g0 = 0, active_m0 = 0;
+
+    uint32_t prev_del = 0, prev_5way = 0, prev_play = 0, prev_s1 = 0, prev_menu = 0;
+    uint32_t idle_ticks = 0;
+    uint32_t tick = 0;
+    int pill_drawn = 0;
+
+    for (;;) {
+        /* Live View heuristic: transparent left-mid margin in both buffers (not USB / MENU) */
+        int is_liveview = ((osd.fb[0][240u * OSD_WIDTH + 10u] & 0xFu) == 0u &&
+                           (osd.fb[1][240u * OSD_WIDTH + 10u] & 0xFu) == 0u);
+
+        uint32_t del  = rx100_input_status(&inp, KSLOT_DELETE);
+        uint32_t fw   = rx100_input_status(&inp, KSLOT_5WAY);
+        uint32_t play = rx100_input_status(&inp, KSLOT_PLAY);
+        uint32_t s1   = rx100_input_status(&inp, KSLOT_S1);
+        uint32_t mbtn = rx100_input_status(&inp, KSLOT_MENU);
+
+        /* Track Playback vs Live View so Trash works normally in Gallery */
+        if (play && !prev_play) {
+            in_playback = !in_playback;
+            if (menu_open) {
+                menu_open = 0;
+                osd_clear_menu(&osd);
+                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+            }
+        }
+        if (s1 && !prev_s1) {
+            in_playback = 0;
+            if (menu_open) {
+                menu_open = 0;
+                osd_clear_menu(&osd);
+                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+            }
+        }
+        if (mbtn && !prev_menu && menu_open) {
+            menu_open = 0;
+            osd_clear_menu(&osd);
+            rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+        }
+
+        /* Only inhibit ?/Trash in Live View shooting mode so it opens our picker cleanly */
+        if (is_liveview && !in_playback) {
+            rx100_input_set_inhibit(&inp, KSLOT_DELETE, 1u);
+        } else {
+            rx100_input_set_inhibit(&inp, KSLOT_DELETE, 0u);
+            if (menu_open) {
+                menu_open = 0;
+                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+            }
+            if (pill_drawn) pill_drawn = 0;
+        }
+
+        /* Toggle Film Picker Menu on ?/Trash rising edge in Live View */
+        if (is_liveview && !in_playback && del && !prev_del) {
+            if (!menu_open) {
+                menu_open = 1;
+                idle_ticks = 0;
+                cursor = active_idx;
+                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 1u);
+                osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
+                tiny_puts_fd(log, "menu open\n");
+            } else {
+                menu_open = 0;
+                osd_clear_menu(&osd);
+                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+                if (active_idx > 0) {
+                    osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
+                    pill_drawn = 1;
+                } else {
+                    osd_clear_pill(&osd);
+                    pill_drawn = 0;
+                }
+                tiny_puts_fd(log, "menu close\n");
+            }
+        }
+
+        if (menu_open) {
+            idle_ticks++;
+            if (fw != prev_5way && fw != 0u) {
+                idle_ticks = 0;
+                if (fw & (FIVEWAY_UP_MASK | FIVEWAY_LEFT_MASK)) {
+                    cursor = (cursor + HUD_LOOK_COUNT - 1) % HUD_LOOK_COUNT;
+                    if (hud_apply_index(log, pa, cursor, &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                        active_idx = cursor;
+                    }
+                    osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
+                } else if (fw & (FIVEWAY_DOWN_MASK | FIVEWAY_RIGHT_MASK)) {
+                    cursor = (cursor + 1) % HUD_LOOK_COUNT;
+                    if (hud_apply_index(log, pa, cursor, &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                        active_idx = cursor;
+                    }
+                    osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
+                } else if (fw & FIVEWAY_CENTER_MASK) {
+                    if (cursor != active_idx) {
+                        if (hud_apply_index(log, pa, cursor, &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                            active_idx = cursor;
+                        }
+                    }
+                    menu_open = 0;
+                    osd_clear_menu(&osd);
+                    rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+                    if (active_idx > 0) {
+                        osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
+                        pill_drawn = 1;
+                    } else {
+                        osd_clear_pill(&osd);
+                        pill_drawn = 0;
+                    }
+                    tiny_puts_fd(log, "menu confirm\n");
+                } else {
+                    tiny_puts_fd(log, "5way raw=");
+                    tiny_puthex_fd(log, fw);
+                    tiny_puts_fd(log, "\n");
+                }
+            } else if (idle_ticks > 200u) {
+                /* 8-second auto-close safety watchdog */
+                menu_open = 0;
+                osd_clear_menu(&osd);
+                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+                if (active_idx > 0) {
+                    osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
+                    pill_drawn = 1;
+                }
+                tiny_puts_fd(log, "menu auto-close\n");
+            } else if ((tick % 3u) == 0u) {
+                /* Keep menu crisp over Sony's periodic OSD refreshes */
+                osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
+            }
+        } else {
+            /* Keep compact top-center pill visible in Live View while a film look is active */
+            if (is_liveview && !in_playback && active_idx > 0 && (tick % 8u) == 0u) {
+                osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
+                pill_drawn = 1;
+            }
+            /* Self-heal ISP SRAM if camera woke from sleep or returned from Playback */
+            if (active_custom && is_liveview && (tick % 35u) == 0u) {
+                uint32_t g0 = 0, m0 = 0;
+                if (read_isp_sentinels(&g0, &m0) == 0 && (g0 != active_g0 || m0 != active_m0)) {
+                    tiny_puts_fd(log, "SRAM reset detected -> re-applying\n");
+                    (void)hud_apply_index(log, pa, active_idx, &active_custom, &active_g0, &active_m0);
+                }
+            }
+        }
+
+        prev_del  = del;
+        prev_5way = fw;
+        prev_play = play;
+        prev_s1   = s1;
+        prev_menu = mbtn;
+        tick++;
+        sys_sleep_ms(40u);
+    }
+    return 0;
 }
 
 static int do_watch(uint32_t pa) {
@@ -686,6 +1010,7 @@ static int usage(const char *err) {
         "  rx100_isp_test apply      <file.blook> [avcam_pa_hex]\n"
         "  rx100_isp_test restore    [avcam_pa_hex]\n"
         "  rx100_isp_test watch      [avcam_pa_hex]\n"
+        "  rx100_isp_test hud        [avcam_pa_hex]\n"
         "  rx100_isp_test stop       [avcam_pa_hex]\n"
         "  rx100_isp_test run-detached-noop <delay_s> <duration_s>\n"
         "  rx100_isp_test run-detached <file.blook> <delay_s> <duration_s> [avcam_pa_hex]\n");
@@ -705,7 +1030,8 @@ int main_c(int argc, char **argv) {
 
     /* Index of the optional trailing [avcam_pa_hex]; 0 = command does not take one */
     int pa_idx = (str_eq(cmd, "probe-ddr") || str_eq(cmd, "probe-mmio") ||
-                  str_eq(cmd, "restore") || str_eq(cmd, "watch") || str_eq(cmd, "stop")) ? 2
+                  str_eq(cmd, "restore") || str_eq(cmd, "watch") ||
+                  str_eq(cmd, "hud") || str_eq(cmd, "stop")) ? 2
                : str_eq(cmd, "apply") ? 3
                : str_eq(cmd, "run-detached") ? 5 : 0;
     if (pa_idx != 0) {
@@ -722,6 +1048,7 @@ int main_c(int argc, char **argv) {
     if (str_eq(cmd, "apply"))      return do_apply(argv[2], pa);
     if (str_eq(cmd, "restore"))    return do_restore(pa);
     if (str_eq(cmd, "watch"))      return do_watch(pa);
+    if (str_eq(cmd, "hud"))        return do_hud(pa);
     if (str_eq(cmd, "stop"))       return do_stop(pa);
     if (str_eq(cmd, "run-detached-noop")) {
         if (argc != 4 || !parse_times(&argv[2], &delay, &duration)) {

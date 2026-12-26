@@ -704,31 +704,50 @@ static int do_hud(uint32_t pa) {
     int active_custom = 0;
     uint32_t active_g0 = 0, active_m0 = 0;
 
-    uint32_t prev_del = 0, prev_5way = 0, prev_play = 0, prev_s1 = 0, prev_menu = 0;
+    uint32_t prev_del = 0, prev_5way = 0, prev_play = 0, prev_s1 = 0, prev_menu = 0, prev_fn = 0;
     uint32_t del_hold_ticks = 0;
     int del_hold_fired = 0;
     uint32_t stock_pill_ticks = 0;
     uint32_t idle_ticks = 0;
     uint32_t tick = 0;
     int pill_drawn = 0;
+    int prev_armed = -1;
 
     for (;;) {
         /*
-         * Live View detection: check pixel (120, 240) — inside 4:3/3:2/16:9 live frame,
-         * outside 4:3 left pillarbox (x=0..80) and outside our menu (MENU_X=146).
-         * Transparent in Live View; opaque black/gray on USB Mode and Sony full-screen MENU.
+         * Robust Live View detection across all aspect ratios (3:2, 4:3, 16:9, 1:1) and DISP modes:
+         * Sample 4 well-separated interior points outside pillarboxes and outside Sony's edge icons.
+         * Full-screen opaque UI (USB Mode, Sony MENU, Help Guide) covers ALL 4 points in BOTH planes;
+         * Live View always leaves at least one of these 4 points transparent.
          */
-        int is_liveview = ((osd.fb[0][240u * OSD_WIDTH + 120u] & 0xFu) == 0u ||
-                           (osd.fb[1][240u * OSD_WIDTH + 120u] & 0xFu) == 0u) &&
-                          ((osd.fb[0][240u * OSD_WIDTH + 520u] & 0xFu) == 0u ||
-                           (osd.fb[1][240u * OSD_WIDTH + 520u] & 0xFu) == 0u);
-        /* Note: if BOTH buffers are opaque at (120,240) OR (520,240), Sony is on USB/MENU screen. */
+        static const uint32_t lv_pts[4] = {
+            140u * OSD_WIDTH + 180u,
+            140u * OSD_WIDTH + 460u,
+            340u * OSD_WIDTH + 180u,
+            340u * OSD_WIDTH + 460u
+        };
+        int is_liveview = 0;
+        if (menu_open) {
+            /* Our own menu covers these interior points; check outside menu at (110,140) & (530,140) */
+            is_liveview = ((osd.fb[0][140u * OSD_WIDTH + 110u] & 0xFu) == 0u ||
+                           (osd.fb[1][140u * OSD_WIDTH + 110u] & 0xFu) == 0u ||
+                           (osd.fb[0][140u * OSD_WIDTH + 530u] & 0xFu) == 0u ||
+                           (osd.fb[1][140u * OSD_WIDTH + 530u] & 0xFu) == 0u);
+        } else {
+            for (int p = 0; p < 4; p++) {
+                if ((osd.fb[0][lv_pts[p]] & 0xFu) == 0u || (osd.fb[1][lv_pts[p]] & 0xFu) == 0u) {
+                    is_liveview = 1;
+                    break;
+                }
+            }
+        }
 
         uint32_t del  = rx100_input_status(&inp, KSLOT_DELETE);
         uint32_t fw   = rx100_input_status(&inp, KSLOT_5WAY);
         uint32_t play = rx100_input_status(&inp, KSLOT_PLAY);
         uint32_t s1   = rx100_input_status(&inp, KSLOT_S1);
         uint32_t mbtn = rx100_input_status(&inp, KSLOT_MENU);
+        uint32_t fn   = rx100_input_status(&inp, KSLOT_FN);
 
         /* Track Playback vs Live View so Trash works normally in Gallery */
         if (play && !prev_play) {
@@ -740,7 +759,7 @@ static int do_hud(uint32_t pa) {
                 rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
             }
         }
-        if (s1 && !prev_s1) {
+        if ((s1 && !prev_s1) || (fn && !prev_fn)) {
             in_playback = 0;
             if (menu_open) {
                 menu_open = 0;
@@ -757,7 +776,15 @@ static int do_hud(uint32_t pa) {
         }
 
         /* Only inhibit ?/Trash in Live View shooting mode so it opens our picker cleanly */
-        if (is_liveview && !in_playback) {
+        int armed = (is_liveview && !in_playback) ? 1 : 0;
+        if (armed != prev_armed) {
+            prev_armed = armed;
+            tiny_puts_fd(log, armed ? "armed=1 (lv)\n" : "armed=0 (");
+            if (!armed) {
+                tiny_puts_fd(log, in_playback ? "pb)\n" : "ui)\n");
+            }
+        }
+        if (armed) {
             rx100_input_set_inhibit(&inp, KSLOT_DELETE, 1u);
             rx100_input_set_global_mute(&inp, menu_open ? 1u : 0u);
         } else {
@@ -921,6 +948,7 @@ static int do_hud(uint32_t pa) {
         prev_play = play;
         prev_s1   = s1;
         prev_menu = mbtn;
+        prev_fn   = fn;
         tick++;
         sys_sleep_ms(40u);
     }

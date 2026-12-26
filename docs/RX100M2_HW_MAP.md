@@ -2,7 +2,10 @@
 
 Verified by static disassembly of `Update_DSCRX100M2V110.exe` (SHA-256 `0621fe4cce53c80497fbae3647ed6da1b621c9b12d6c423a4100f3271d630e5f`), unpacked via `ma1co/fwtool.py`.
 
-> **Unverified runtime assumptions:** `/dev/mem` accessibility, the SD card `/mnt` mount path, and the exact physical load address of `av-cam.bin` (`0x83441000` candidate) are **not yet proven on a physical camera**. Verify via read-only `rx100_isp_test probe` first.
+> **Live hardware verification status (DSC-RX100M2):**
+> - **Verified on physical hardware:** `av-cam.bin` loads at `PA 0x83441000` (`ORIL` header + all four 32-byte writer signatures confirmed on both v1.00 live RAM and v1.10 binary), USB Service Mode (`senser`) + `readHasp()` + `readMemory()` + live BusyBox v1.13.4 root shell work, `/dev/mem` exists, `/tmp` is mounted on **NAND VFAT `/dev/nflasha7`** (`rw,sync,dirsync` — NOT tmpfs!), and the H10 source tables in the 9.3 MB live RAM dump (`0x83441000..0x83D84000`) confirm active matrix table `T = 0xC3AA2448` (`row_sums ≈ 1024`) and LUT source `0xC3AA2D48` (`max |dY,dCb,dCr| = 0, 33, 37`).
+> - **v1.00 vs v1.10 diff (from live v1.00 dump vs official v1.10 `av-cam.bin`):** `0x000000..0x4264BC` (first 4.35 MB, covering the entire CamCore ISP/gamma/matrix/LUT code) has **zero code differences**; v1.10 changes are surgical lens/AF routines around `0x47B680`, `0x4A4560`, and `0x4BACD0`.
+> - **Still unverified on physical hardware:** `probe-mmio` ISP register read/clock-gating behavior, `run-detached` survival across USB unplug, and whether JPEGs use the direct or staged ISP path (H10).
 
 ## 1. Platform Summary
 
@@ -10,6 +13,16 @@ Verified by static disassembly of `Update_DSCRX100M2V110.exe` (SHA-256 `0621fe4c
 - **Model ID:** `0x32020010`
 - **OS:** Linux `2.6.29.6-rt24-alp_nl` (`vmlinux.bin`, rootfs `/usr` cramfs on `/dev/nflasha8`, writable NAND VFAT `/setting` on `/dev/nflasha2`) + µITRON RTOS (`av-cam.bin`, ORIL image linked at `VA 0xC3441000`, size `0x627188`)
 - **PlayMemories Camera Apps / Android:** None
+- **Reset:** `/setting/kemco.txt` sets `warm.mode=2`, so switching the camera off may be a warm suspend that keeps RAM (and any patched writer) alive. **Pull the battery** (USB unplugged, wait about 10 s) for a guaranteed RAM reset. Never rely on the power switch.
+
+### Probing order
+
+| Command | Touches | Failure means |
+| :--- | :--- | :--- |
+| `probe-ddr` | av-cam DDR only (`ORIL` + 4 x 32-byte signatures). Never maps `0xF4xxxxxx`. | wrong load address or firmware: stop |
+| `probe-mmio` | runs `probe-ddr` first, then reads ISP registers | killed after "dying here = ISP clock-gated": the ISP has no clock in this mode (expected risk in USB mode). Not saved: idle/implausible values |
+
+`probe-mmio` saves `/tmp/rx100_stock_isp.bin` only if all writers are stock, two consecutive reads match and the values are plausible.
 
 ## 2. Dynamic Linker & Boot Hook Findings (`sonyld.so`, `init`, `bootin.elf`)
 
@@ -40,10 +53,10 @@ Register offsets match BIONZ X (`CXD90014` / A6000) identically, shifted from `0
 ### Alternate Firmware Write Paths (Known Bypass Risk — H10)
 
 The four primary writers above do not cover every hardware path:
-- **Gamma mode 9:** `0xC35785C8` writes `0xF401C700` and `0xF401C800`.
-- **Context byte `+5` set:** Matrix routes through `0xC357A524`, and the 3D LUT copies through a staging buffer at `0xC34E8626`.
+- **Mode 9:** gamma goes to `0xF401C700`/`0xF401C800` (`0xC35785C8`), only the Live View matrix is written, and no 3D LUT is written at all. The Live View matrix has no other writer, so it may be idle elsewhere.
+- **Staged (`context[5] == 1`):** matrix, gamma and LUT go into a register image in DDR that is loaded later.
 
-Verify during hardware testing whether Live View and saved JPEGs both reflect the patched tables under normal P/A/S/M shooting; if not, cover these paths or patch the source tables in RAM.
+Both matrices are fed from the same nine values. Full trace, source-table addresses and RAM-dump parser: [`H10_SOURCE_DESIGN.md`](H10_SOURCE_DESIGN.md).
 
 ### 3D LUT Hardware Encoding (`Create3DLUT` at `0xC37DBB2C`)
 
@@ -69,6 +82,15 @@ Verify during hardware testing whether Live View and saved JPEGs both reflect th
   ```c
   uint32_t word = ((dY & 0x7F) << 16) | ((dCb & 0x7F) << 8) | (dCr & 0x7F);
   ```
+  `tests/test_unicorn_isp.py` runs the real `Create3DLUT` and confirms the bit positions, the scatter table, and (from its BT.709->601 coefficients) which field and axis is Cb and which is Cr.
+- **The chroma axis is companded, not linear.** The firmware's own colour conversion expands node codes and `dCb`/`dCr` through a table at `0xC3A01B68` (`0..128 -> 0..512`) before doing linear maths, and compresses the result with `0xC3A01967`. The 9 chroma nodes therefore sit at these fractions of full-scale chroma (0.5):
+
+  | Node offset from centre | 0 | +-1 | +-2 | +-3 | +-4 |
+  | :--- | :--- | :--- | :--- | :--- | :--- |
+  | Linear assumption | 0 | 0.25 | 0.50 | 0.75 | 1.00 |
+  | Firmware table | 0 | 0.107 | 0.279 | 0.557 | 1.000 |
+
+  A 3D LUT compiled with evenly spaced chroma nodes and linear deltas will be wrong for moderately saturated colours. Inferred from firmware maths; confirm on hardware with a saturation ramp. The Y axis is linear (`0, 64, 128, 192, 256`).
 
 ## 4. Creative Style Hook (`wrapperCreativeStyle.so`)
 

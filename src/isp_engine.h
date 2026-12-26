@@ -6,13 +6,17 @@
  *
  * Safety contract:
  *   1. Never writes to NAND flash.
- *   2. Validates avcam_pa alignment + memrsv bounds + ORIL magic + 32-byte writer sigs.
+ *   2. Validates avcam_pa alignment + memrsv bounds + ORIL magic + 32-byte writer sigs
+ *      before touching any 0xF4xxxxxx register.
  *   3. Patches Thumb prologues with a single atomic 16-bit write (never byte-by-byte),
  *      followed by ARMv6 DSB + per-CPU cacheflush across online Linux CPUs.
- *   4. Pre-maps all DDR/MMIO regions before touching hardware; rolls back on any error.
- *   5. Snapshots stock hardware registers before first apply and restores both
- *      writer prologues AND stock SRAM registers on restore.
- *   6. Always clears 3D LUT WEN (0xF4015D40) on exit.
+ *   4. Pre-maps all DDR/MMIO regions before modifying hardware; rolls back on any error.
+ *   5. Every apply is preceded by isp_take_stock_snapshot(): writers stock, two identical
+ *      consecutive reads, plausible content. A snapshot is never carried over between looks.
+ *   6. isp_restore_stock() un-patches writers first (DDR-only, cannot bus-fault), then
+ *      rewrites SRAM only for the blocks that were actually patched.
+ *   7. Never writes the gamma segment registers; refuses if they differ from the .blook.
+ *   8. Always clears 3D LUT WEN (0xF4015D40) after touching the banks.
  */
 
 #include <stdint.h>
@@ -30,7 +34,7 @@ struct isp_snapshot {
     uint32_t valid;
     uint32_t gamma_segs[BLOOK_GAMMA_SEG_COUNT];
     uint32_t gamma[BLOOK_GAMMA_COUNT];
-    int32_t  matrix_main[9];
+    int32_t  matrix_main[9];   /* raw 0xF401550C.. words; decode with isp_decode_main() */
     uint32_t matrix_lv_raw[6]; /* raw 0xF401C308..0xF401C31C */
     int16_t  matrix_lv[9];     /* unpacked 13-bit signed */
     uint32_t lut3d[BLOOK_LUT3D_COUNT];
@@ -121,7 +125,7 @@ static inline int check_writer_sig32(const volatile uint8_t *code, const uint8_t
     return -1;
 }
 
-/* Atomic 16-bit Thumb prologue patch/unpatch */
+/* Atomic 16-bit Thumb prologue patch/unpatch. Returns 0 only if DDR reads back as wanted. */
 static inline int set_writer_patched(volatile uint8_t *code, const uint8_t expected[WRITER_SIG_LEN], int enable) {
     int st = check_writer_sig32(code, expected);
     if (st < 0) return -1;
@@ -132,7 +136,36 @@ static inline int set_writer_patched(volatile uint8_t *code, const uint8_t expec
         *(volatile uint16_t *)code = want;
         flush_code_all_cpus((void *)code, WRITER_SIG_LEN);
     }
-    return 0;
+    return (check_writer_sig32(code, expected) == (enable ? 1 : 0)) ? 0 : -2;
+}
+
+/* Hardware blocks, in the same order as the writer tables below */
+#define ISP_BLK_GAMMA 0
+#define ISP_BLK_MAIN  1
+#define ISP_BLK_LV    2
+#define ISP_BLK_LUT   3
+#define ISP_BLK_COUNT 4
+#define ISP_ALL_BLOCKS 0xFu
+
+static const uint32_t ISP_WRITER_OFFS[ISP_BLK_COUNT] = {
+    RX100M2_OFF_GAMMA_WRITER, RX100M2_OFF_MAT_MAIN_WRITER,
+    RX100M2_OFF_MAT_LV_WRITER, RX100M2_OFF_LUT3D_WRITER
+};
+
+static inline const uint8_t *isp_writer_sig(int blk) {
+    switch (blk) {
+    case ISP_BLK_GAMMA: return SIG_GAMMA_WRITER;
+    case ISP_BLK_MAIN:  return SIG_MAT_MAIN_WRITER;
+    case ISP_BLK_LV:    return SIG_MAT_LV_WRITER;
+    default:            return SIG_LUT3D_WRITER;
+    }
+}
+
+static inline uint32_t isp_blocks_from_flags(uint32_t flags) {
+    return ((flags & BLOOK_HAS_GAMMA)     ? (1u << ISP_BLK_GAMMA) : 0u) |
+           ((flags & BLOOK_HAS_MATRIX)    ? (1u << ISP_BLK_MAIN)  : 0u) |
+           ((flags & BLOOK_HAS_LV_MATRIX) ? (1u << ISP_BLK_LV)    : 0u) |
+           ((flags & BLOOK_HAS_LUT3D)     ? (1u << ISP_BLK_LUT)   : 0u);
 }
 
 /* Verify ORIL magic at avcam_pa + 4 (read-only) */
@@ -151,68 +184,200 @@ static inline int isp_verify_all_writers(int mem_fd, uint32_t avcam_pa, int out_
         for (int i = 0; i < 4; i++) out_states[i] = -20;
         return -1;
     }
-    const uint32_t offs[4] = {
-        RX100M2_OFF_GAMMA_WRITER,
-        RX100M2_OFF_MAT_MAIN_WRITER,
-        RX100M2_OFF_MAT_LV_WRITER,
-        RX100M2_OFF_LUT3D_WRITER
-    };
-    const uint8_t *sigs[4] = {
-        SIG_GAMMA_WRITER,
-        SIG_MAT_MAIN_WRITER,
-        SIG_MAT_LV_WRITER,
-        SIG_LUT3D_WRITER
-    };
     int all_ok = 1;
     for (int i = 0; i < 4; i++) {
         struct devmem_region r;
-        if (devmem_open_region(mem_fd, avcam_pa + offs[i], WRITER_SIG_LEN, 0, &r) != 0) {
+        if (devmem_open_region(mem_fd, avcam_pa + ISP_WRITER_OFFS[i], WRITER_SIG_LEN, 0, &r) != 0) {
             out_states[i] = -10;
             all_ok = 0;
             continue;
         }
-        out_states[i] = check_writer_sig32(r.ptr, sigs[i]);
+        out_states[i] = check_writer_sig32(r.ptr, isp_writer_sig(i));
         if (out_states[i] < 0) all_ok = 0;
         devmem_close_region(&r);
     }
     return all_ok ? 0 : -1;
 }
 
-/* Snapshot current hardware ISP SRAM registers (read-only) */
-static inline int isp_capture_snapshot(int mem_fd, struct isp_snapshot *snap) {
-    struct devmem_region r_gam = {0}, r_segs = {0}, r_mat = {0}, r_lv = {0};
-    struct devmem_region r_banks[8];
-    for (int b = 0; b < 8; b++) { r_banks[b].base = 0; r_banks[b].map_len = 0; r_banks[b].ptr = 0; }
+/* Result codes shared by the CLI, the detached tester and the .so */
+enum {
+    ISP_OK              =   0,
+    ISP_ERR_PA          =  -1, /* avcam_pa unaligned / outside memrsv */
+    ISP_ERR_BLOOK       =  -2,
+    ISP_ERR_DEVMEM      =  -3,
+    ISP_ERR_ORIL        =  -4,
+    ISP_ERR_MAP_DDR     =  -5,
+    ISP_ERR_SIG         =  -6,
+    ISP_ERR_PATCH       =  -7, /* prologue write did not stick (rolled back) */
+    ISP_ERR_MAP_MMIO    =  -8,
+    ISP_ERR_NOT_STOCK   =  -9, /* a writer is still patched */
+    ISP_ERR_NO_STOCK    = -10, /* look was active and no stock snapshot exists for it */
+    ISP_ERR_UNSTABLE    = -11, /* no two consecutive snapshots matched */
+    ISP_ERR_IMPLAUSIBLE = -12, /* all-zero / idle / polluted ISP registers */
+    ISP_ERR_SEGS        = -13, /* live gamma segment counts != .blook counts */
+    ISP_ERR_LV_IDLE     = -14  /* compose requested but live-view matrix is idle */
+};
 
-    int rc = 0;
-    if (devmem_open_region(mem_fd, CXD4132_GAMMA_PA, CXD4132_GAMMA_WORDS * 4u, 0, &r_gam) != 0 ||
-        devmem_open_region(mem_fd, CXD4132_GAMMA_SEGS_PA, BLOOK_GAMMA_SEG_COUNT * 4u, 0, &r_segs) != 0 ||
-        devmem_open_region(mem_fd, CXD4132_MAT_MAIN_PA, CXD4132_MAT_MAIN_WORDS * 4u, 0, &r_mat) != 0 ||
-        devmem_open_region(mem_fd, CXD4132_MAT_LV_BASE_PA, 0x40u, 0, &r_lv) != 0) {
-        rc = -1;
-        goto cleanup;
+static inline const char *isp_strerror(int rc) {
+    switch (rc) {
+    case ISP_OK:              return "ok";
+    case ISP_ERR_PA:          return "avcam_pa not 4KB-aligned inside memrsv";
+    case ISP_ERR_BLOOK:       return "invalid .blook v2";
+    case ISP_ERR_DEVMEM:      return "cannot open /dev/mem";
+    case ISP_ERR_ORIL:        return "ORIL magic mismatch (wrong avcam_pa or firmware)";
+    case ISP_ERR_MAP_DDR:     return "mmap of av-cam DDR failed";
+    case ISP_ERR_SIG:         return "writer signature mismatch (wrong firmware)";
+    case ISP_ERR_PATCH:       return "writer patch did not stick (rolled back)";
+    case ISP_ERR_MAP_MMIO:    return "mmap of ISP registers failed";
+    case ISP_ERR_NOT_STOCK:   return "a writer is still patched";
+    case ISP_ERR_NO_STOCK:    return "look was active without a stock snapshot; writers un-patched, "
+                                     "change Creative Style and retry";
+    case ISP_ERR_UNSTABLE:    return "ISP registers never settled";
+    case ISP_ERR_IMPLAUSIBLE: return "ISP registers implausible (idle/all-zero?); enter Live View";
+    case ISP_ERR_SEGS:        return "live gamma segment counts differ from .blook";
+    case ISP_ERR_LV_IDLE:     return "live-view matrix idle; cannot compose look x stock";
+    default:                  return "unknown error";
     }
-    for (int b = 0; b < 8; b++) {
-        if (devmem_open_region(mem_fd, CXD4132_LUT3D_BANKS[b].phys_addr,
-                               CXD4132_LUT3D_BANKS[b].word_count * 4u, 0, &r_banks[b]) != 0) {
-            rc = -2;
-            goto cleanup;
+}
+
+/* All MMIO regions the engine uses. Map first, touch later. */
+struct isp_mmio {
+    struct devmem_region gam, segs, mat, lv, wen, banks[8];
+};
+
+static inline void isp_mmio_unmap(struct isp_mmio *m) {
+    for (int b = 0; b < 8; b++) devmem_close_region(&m->banks[b]);
+    devmem_close_region(&m->wen);
+    devmem_close_region(&m->lv);
+    devmem_close_region(&m->mat);
+    devmem_close_region(&m->segs);
+    devmem_close_region(&m->gam);
+}
+
+static inline void devmem_clear_region(struct devmem_region *r) {
+    r->base = 0;
+    r->map_len = 0;
+    r->ptr = 0;
+}
+
+/* Map the regions for `blocks` (bitmask of 1 << ISP_BLK_*); all-or-nothing. */
+static inline int isp_mmio_map(int fd, uint32_t blocks, int writable, struct isp_mmio *m) {
+    devmem_clear_region(&m->gam);
+    devmem_clear_region(&m->segs);
+    devmem_clear_region(&m->mat);
+    devmem_clear_region(&m->lv);
+    devmem_clear_region(&m->wen);
+    for (int b = 0; b < 8; b++) devmem_clear_region(&m->banks[b]);
+
+    int bad = 0;
+    if (blocks & (1u << ISP_BLK_GAMMA)) {
+        bad |= devmem_open_region(fd, CXD4132_GAMMA_PA, CXD4132_GAMMA_WORDS * 4u, writable, &m->gam);
+        bad |= devmem_open_region(fd, CXD4132_GAMMA_SEGS_PA, BLOOK_GAMMA_SEG_COUNT * 4u, 0, &m->segs);
+    }
+    if (blocks & (1u << ISP_BLK_MAIN)) {
+        bad |= devmem_open_region(fd, CXD4132_MAT_MAIN_PA, CXD4132_MAT_MAIN_WORDS * 4u, writable, &m->mat);
+    }
+    if (blocks & (1u << ISP_BLK_LV)) {
+        bad |= devmem_open_region(fd, CXD4132_MAT_LV_BASE_PA, 0x40u, writable, &m->lv);
+    }
+    if (blocks & (1u << ISP_BLK_LUT)) {
+        bad |= devmem_open_region(fd, CXD4132_LUT3D_WEN_PA, 4u, writable, &m->wen);
+        for (int b = 0; b < 8; b++) {
+            bad |= devmem_open_region(fd, CXD4132_LUT3D_BANKS[b].phys_addr,
+                                      CXD4132_LUT3D_BANKS[b].word_count * 4u, writable, &m->banks[b]);
         }
     }
+    if (bad) {
+        isp_mmio_unmap(m);
+        return ISP_ERR_MAP_MMIO;
+    }
+    return ISP_OK;
+}
 
+/*
+ * Decode one main-matrix readback word. Sony stores s16 sign-extended to 32 bits, but the
+ * register may only implement the low 13..32 bits, so -96 can read back as 0x00001FA0,
+ * 0x0000FFA0 or 0xFFFFFFA0. The coefficients share their source (P+0x0E) with the 13-bit
+ * live-view matrix, so 13 bits always hold the full value. Returns -1 if the upper bits are
+ * neither zero nor a (possibly truncated) sign extension.
+ */
+static inline int isp_decode_main(uint32_t raw, int32_t *out) {
+    int32_t  v  = sign_extend_13(raw);
+    uint32_t hi = raw & ~0x1FFFu;
+    *out = v;
+    if (hi == 0u) return 0;
+    if (v >= 0) return -1;
+    return ((hi + 0x2000u) & (hi + 0x1FFFu)) == 0u ? 0 : -1;
+}
+
+static inline int isp_mat3_plausible(const int32_t m[9]) {
+    for (int r = 0; r < 3; r++) {
+        if (m[r * 4] <= 0) return 0;                              /* stock diagonal is positive */
+        if (m[r * 3] + m[r * 3 + 1] + m[r * 3 + 2] <= 0) return 0; /* neutral must not go black */
+    }
+    return 1;
+}
+
+/*
+ * Bitmask (1 << ISP_BLK_*) of blocks whose content cannot be a live stock configuration.
+ * An all-zero 3D LUT is legitimate (zero deltas = neutral), so only stray bits reject it.
+ */
+static inline uint32_t isp_snapshot_implausible(const struct isp_snapshot *s) {
+    uint32_t bad = 0;
+
+    uint32_t knots = 0;
+    for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) {
+        if (s->gamma_segs[i] > 6u) bad |= 1u << ISP_BLK_GAMMA;
+        else knots += 1u << s->gamma_segs[i];
+    }
+    if (knots != BLOOK_GAMMA_COUNT) bad |= 1u << ISP_BLK_GAMMA;
+    for (uint32_t i = 0; i < BLOOK_GAMMA_COUNT; i++) {
+        if (s->gamma[i] > 1023u) bad |= 1u << ISP_BLK_GAMMA;
+    }
+    if (s->gamma[BLOOK_GAMMA_COUNT - 1u] <= s->gamma[0]) bad |= 1u << ISP_BLK_GAMMA;
+
+    int32_t m[9];
+    for (int i = 0; i < 9; i++) {
+        if (isp_decode_main((uint32_t)s->matrix_main[i], &m[i]) != 0) bad |= 1u << ISP_BLK_MAIN;
+    }
+    if (!isp_mat3_plausible(m)) bad |= 1u << ISP_BLK_MAIN;
+
+    for (int i = 0; i < 9; i++) m[i] = s->matrix_lv[i];
+    if (!isp_mat3_plausible(m)) bad |= 1u << ISP_BLK_LV;
+
+    for (uint32_t i = 0; i < BLOOK_LUT3D_COUNT; i++) {
+        if (s->lut3d[i] & ~0x007F7F7Fu) bad |= 1u << ISP_BLK_LUT;
+    }
+    return bad;
+}
+
+/*
+ * Blocks that must be plausible before anything is applied. The live-view matrix is excluded:
+ * av-cam only writes it on the mode-9 path (0xC34E8778), so it can be idle in stills modes.
+ * isp_apply_blook() rejects an idle one when a look has to be composed with it.
+ */
+#define ISP_REQUIRED_BLOCKS ((1u << ISP_BLK_GAMMA) | (1u << ISP_BLK_MAIN) | (1u << ISP_BLK_LUT))
+
+static inline int isp_snapshot_usable(const struct isp_snapshot *s) {
+    return s->magic == SNAP_MAGIC && s->valid &&
+           (isp_snapshot_implausible(s) & ISP_REQUIRED_BLOCKS) == 0u;
+}
+
+/* Read every ISP register the engine can modify (read-only mapping already in `m`) */
+static inline void isp_read_mmio(const struct isp_mmio *m, struct isp_snapshot *snap) {
     snap->magic = SNAP_MAGIC;
     snap->valid = 1u;
 
-    const volatile uint32_t *gam = (const volatile uint32_t *)r_gam.ptr;
-    for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) snap->gamma[i] = gam[i];
-
-    const volatile uint32_t *segs = (const volatile uint32_t *)r_segs.ptr;
+    const volatile uint32_t *segs = (const volatile uint32_t *)m->segs.ptr;
     for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) snap->gamma_segs[i] = segs[i];
 
-    const volatile uint32_t *mat = (const volatile uint32_t *)r_mat.ptr;
+    const volatile uint32_t *gam = (const volatile uint32_t *)m->gam.ptr;
+    for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) snap->gamma[i] = gam[i];
+
+    const volatile uint32_t *mat = (const volatile uint32_t *)m->mat.ptr;
     for (uint32_t i = 0; i < CXD4132_MAT_MAIN_WORDS; i++) snap->matrix_main[i] = (int32_t)mat[i];
 
-    const volatile uint32_t *lv = (const volatile uint32_t *)r_lv.ptr;
+    const volatile uint32_t *lv = (const volatile uint32_t *)m->lv.ptr;
     for (int row = 0; row < 3; row++) {
         uint32_t v0 = lv[2u + (uint32_t)(row * 2)];
         uint32_t v1 = lv[3u + (uint32_t)(row * 2)];
@@ -224,124 +389,190 @@ static inline int isp_capture_snapshot(int mem_fd, struct isp_snapshot *snap) {
     }
 
     for (int b = 0; b < 8; b++) {
-        const volatile uint32_t *bk = (const volatile uint32_t *)r_banks[b].ptr;
+        const volatile uint32_t *bk = (const volatile uint32_t *)m->banks[b].ptr;
         uint32_t woff = CXD4132_LUT3D_BANKS[b].word_offset;
         uint32_t cnt  = CXD4132_LUT3D_BANKS[b].word_count;
         for (uint32_t i = 0; i < cnt; i++) snap->lut3d[woff + i] = bk[i];
     }
+}
 
-cleanup:
-    for (int b = 0; b < 8; b++) devmem_close_region(&r_banks[b]);
-    devmem_close_region(&r_lv);
-    devmem_close_region(&r_mat);
-    devmem_close_region(&r_segs);
-    devmem_close_region(&r_gam);
+static inline int isp_snapshot_equal(const struct isp_snapshot *a, const struct isp_snapshot *b) {
+    for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) if (a->gamma_segs[i] != b->gamma_segs[i]) return 0;
+    for (uint32_t i = 0; i < BLOOK_GAMMA_COUNT; i++)     if (a->gamma[i] != b->gamma[i]) return 0;
+    for (uint32_t i = 0; i < 9u; i++)                    if (a->matrix_main[i] != b->matrix_main[i]) return 0;
+    for (uint32_t i = 0; i < 6u; i++)                    if (a->matrix_lv_raw[i] != b->matrix_lv_raw[i]) return 0;
+    for (uint32_t i = 0; i < BLOOK_LUT3D_COUNT; i++)     if (a->lut3d[i] != b->lut3d[i]) return 0;
+    return 1;
+}
+
+#define ISP_SETTLE_INTERVAL_MS 50u
+#define ISP_SETTLE_MAX_READS   40u /* ~2 s upper bound */
+
+/*
+ * Read the ISP until two consecutive snapshots ~50 ms apart match and no 3D LUT write is in
+ * flight. `snap` always holds the last read, even on ISP_ERR_UNSTABLE.
+ */
+static inline int isp_read_settled(int fd, struct isp_snapshot *snap, struct isp_snapshot *scratch) {
+    struct isp_mmio m;
+    int rc = isp_mmio_map(fd, ISP_ALL_BLOCKS, 0, &m);
+    if (rc != ISP_OK) return rc;
+
+    rc = ISP_ERR_UNSTABLE;
+    isp_read_mmio(&m, snap);
+    for (uint32_t n = 1; n < ISP_SETTLE_MAX_READS; n++) {
+        sys_sleep_ms(ISP_SETTLE_INTERVAL_MS);
+        struct isp_snapshot *cur = (n & 1u) ? scratch : snap;
+        isp_read_mmio(&m, cur);
+        if (*(const volatile uint32_t *)m.wen.ptr == 0u && isp_snapshot_equal(snap, scratch)) {
+            rc = ISP_OK;
+            break;
+        }
+        if (n == ISP_SETTLE_MAX_READS - 1u && cur == scratch) isp_read_mmio(&m, snap);
+    }
+    isp_mmio_unmap(&m);
     return rc;
 }
 
-/* Restore all 4 writer prologues AND (if provided) write back snapshotted stock SRAM */
+/* Map all 4 writer prologues, verify ORIL + signatures. On failure nothing stays mapped. */
+static inline int isp_map_writers(int fd, uint32_t avcam_pa, int writable,
+                                  struct devmem_region rw[ISP_BLK_COUNT], uint32_t *out_patched) {
+    int rc = ISP_OK;
+    *out_patched = 0;
+    for (int i = 0; i < ISP_BLK_COUNT; i++) devmem_clear_region(&rw[i]);
+    if (!avcam_pa_in_bounds(avcam_pa)) return ISP_ERR_PA;
+    if (isp_verify_oril(fd, avcam_pa) != 0) return ISP_ERR_ORIL;
+    for (int i = 0; i < ISP_BLK_COUNT && rc == ISP_OK; i++) {
+        if (devmem_open_region(fd, avcam_pa + ISP_WRITER_OFFS[i], WRITER_SIG_LEN, writable, &rw[i]) != 0) {
+            rc = ISP_ERR_MAP_DDR;
+            break;
+        }
+        int st = check_writer_sig32(rw[i].ptr, isp_writer_sig(i));
+        if (st < 0) rc = ISP_ERR_SIG;
+        else if (st == 1) *out_patched |= 1u << i;
+    }
+    if (rc != ISP_OK) {
+        for (int i = 0; i < ISP_BLK_COUNT; i++) devmem_close_region(&rw[i]);
+    }
+    return rc;
+}
+
+static inline void isp_pack_lv(const int16_t m[9], const volatile uint32_t *lv, uint32_t out[6]) {
+    for (int row = 0; row < 3; row++) {
+        uint32_t c0 = ((uint32_t)(uint16_t)m[row * 3 + 0]) & 0x1FFFu;
+        uint32_t c1 = ((uint32_t)(uint16_t)m[row * 3 + 1]) & 0x1FFFu;
+        uint32_t c2 = ((uint32_t)(uint16_t)m[row * 3 + 2]) & 0x1FFFu;
+        out[row * 2 + 0] = (lv[2u + (uint32_t)(row * 2)] & 0xE000E000u) | (c0 << 16) | c1;
+        out[row * 2 + 1] = (lv[3u + (uint32_t)(row * 2)] & 0xE000FFFFu) | (c2 << 16);
+    }
+}
+
+static inline void isp_write_lut(const struct isp_mmio *m, const uint32_t *lut) {
+    volatile uint32_t *wen = (volatile uint32_t *)m->wen.ptr;
+    *wen = 1u;
+    armv6_dsb();
+    for (int b = 0; b < 8; b++) {
+        volatile uint32_t *bk = (volatile uint32_t *)m->banks[b].ptr;
+        uint32_t woff = CXD4132_LUT3D_BANKS[b].word_offset;
+        uint32_t cnt  = CXD4132_LUT3D_BANKS[b].word_count;
+        for (uint32_t i = 0; i < cnt; i++) bk[i] = lut[woff + i];
+    }
+    armv6_dsb();
+    *wen = 0u;
+    armv6_dsb();
+}
+
+/*
+ * Un-patch all 4 writers, then (if `snap` is valid) put the stock SRAM content back for the
+ * blocks that were patched. Un-patching comes first because it only touches DDR: if the ISP
+ * is clock-gated and the MMIO access faults, av-cam is already back to stock code.
+ * Blocks whose writer was never patched are left alone: av-cam kept them current.
+ */
 static inline int isp_restore_stock(uint32_t avcam_pa, const struct isp_snapshot *snap) {
-    if (!avcam_pa_in_bounds(avcam_pa)) return -1;
+    if (!avcam_pa_in_bounds(avcam_pa)) return ISP_ERR_PA;
     int fd = (int)sys_open("/dev/mem", SYS_O_RDWR | SYS_O_SYNC, 0);
-    if (fd < 0) return -3;
+    if (fd < 0) return ISP_ERR_DEVMEM;
 
-    int rc = 0;
-    struct devmem_region rw[4];
-    const uint32_t offs[4] = {
-        RX100M2_OFF_GAMMA_WRITER, RX100M2_OFF_MAT_MAIN_WRITER,
-        RX100M2_OFF_MAT_LV_WRITER, RX100M2_OFF_LUT3D_WRITER
-    };
-    const uint8_t *sigs[4] = {
-        SIG_GAMMA_WRITER, SIG_MAT_MAIN_WRITER, SIG_MAT_LV_WRITER, SIG_LUT3D_WRITER
-    };
-    for (int i = 0; i < 4; i++) { rw[i].base = 0; rw[i].map_len = 0; rw[i].ptr = 0; }
-
-    if (isp_verify_oril(fd, avcam_pa) != 0) { rc = -4; goto out_close; }
-
-    /* Pre-map all 4 writer pages before touching any */
-    for (int i = 0; i < 4; i++) {
-        if (devmem_open_region(fd, avcam_pa + offs[i], WRITER_SIG_LEN, 1, &rw[i]) != 0) {
-            rc = -5;
-            goto out_unmap;
-        }
-        if (check_writer_sig32(rw[i].ptr, sigs[i]) < 0) {
-            rc = -6;
-            goto out_unmap;
-        }
+    struct devmem_region rw[ISP_BLK_COUNT];
+    uint32_t patched = 0;
+    int rc = isp_map_writers(fd, avcam_pa, 1, rw, &patched);
+    if (rc != ISP_OK) {
+        sys_close(fd);
+        return rc;
+    }
+    for (int i = 0; i < ISP_BLK_COUNT; i++) {
+        if (set_writer_patched(rw[i].ptr, isp_writer_sig(i), 0) != 0) rc = ISP_ERR_PATCH;
+        devmem_close_region(&rw[i]);
     }
 
-    /* 1. Un-patch all 4 writers atomically */
-    for (int i = 0; i < 4; i++) {
-        if (set_writer_patched(rw[i].ptr, sigs[i], 0) != 0) rc = -7;
-    }
-
-    /* 2. If we have a valid stock snapshot, also restore hardware SRAM immediately */
-    if (snap && snap->magic == SNAP_MAGIC && snap->valid) {
-        struct devmem_region r_gam = {0}, r_segs = {0}, r_mat = {0}, r_lv = {0}, r_wen = {0};
-        struct devmem_region r_banks[8];
-        for (int b = 0; b < 8; b++) { r_banks[b].base = 0; r_banks[b].map_len = 0; r_banks[b].ptr = 0; }
-
-        if (devmem_open_region(fd, CXD4132_GAMMA_PA, CXD4132_GAMMA_WORDS * 4u, 1, &r_gam) == 0) {
-            volatile uint32_t *g = (volatile uint32_t *)r_gam.ptr;
-            for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) g[i] = snap->gamma[i];
-            devmem_close_region(&r_gam);
-        } else { rc = -8; }
-
-        if (devmem_open_region(fd, CXD4132_GAMMA_SEGS_PA, BLOOK_GAMMA_SEG_COUNT * 4u, 1, &r_segs) == 0) {
-            volatile uint32_t *s = (volatile uint32_t *)r_segs.ptr;
-            for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) s[i] = snap->gamma_segs[i];
-            devmem_close_region(&r_segs);
-        } else { rc = -8; }
-
-        if (devmem_open_region(fd, CXD4132_MAT_MAIN_PA, CXD4132_MAT_MAIN_WORDS * 4u, 1, &r_mat) == 0) {
-            volatile uint32_t *m = (volatile uint32_t *)r_mat.ptr;
-            for (uint32_t i = 0; i < CXD4132_MAT_MAIN_WORDS; i++) m[i] = (uint32_t)snap->matrix_main[i];
-            devmem_close_region(&r_mat);
-        } else { rc = -8; }
-
-        if (devmem_open_region(fd, CXD4132_MAT_LV_BASE_PA, 0x40u, 1, &r_lv) == 0) {
-            volatile uint32_t *lv = (volatile uint32_t *)r_lv.ptr;
-            for (int row = 0; row < 3; row++) {
-                lv[2u + (uint32_t)(row * 2)] = snap->matrix_lv_raw[row * 2 + 0];
-                lv[3u + (uint32_t)(row * 2)] = snap->matrix_lv_raw[row * 2 + 1];
+    if (patched != 0u && snap && snap->magic == SNAP_MAGIC && snap->valid) {
+        struct isp_mmio m;
+        if (isp_mmio_map(fd, patched, 1, &m) != ISP_OK) {
+            rc = ISP_ERR_MAP_MMIO;
+        } else {
+            if (m.gam.ptr) {
+                volatile uint32_t *g = (volatile uint32_t *)m.gam.ptr;
+                for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) g[i] = snap->gamma[i];
             }
-            devmem_close_region(&r_lv);
-        } else { rc = -8; }
-
-        if (devmem_open_region(fd, CXD4132_LUT3D_WEN_PA, 4u, 1, &r_wen) == 0) {
-            int banks_ok = 1;
-            for (int b = 0; b < 8; b++) {
-                if (devmem_open_region(fd, CXD4132_LUT3D_BANKS[b].phys_addr,
-                                       CXD4132_LUT3D_BANKS[b].word_count * 4u, 1, &r_banks[b]) != 0) {
-                    banks_ok = 0;
-                    break;
+            if (m.mat.ptr) {
+                volatile uint32_t *mat = (volatile uint32_t *)m.mat.ptr;
+                for (uint32_t i = 0; i < CXD4132_MAT_MAIN_WORDS; i++) {
+                    int32_t v;
+                    (void)isp_decode_main((uint32_t)snap->matrix_main[i], &v);
+                    mat[i] = (uint32_t)v; /* same sign-extended form av-cam writes */
                 }
             }
-            if (banks_ok) {
-                volatile uint32_t *wen = (volatile uint32_t *)r_wen.ptr;
-                *wen = 1u;
-                armv6_dsb();
-                for (int b = 0; b < 8; b++) {
-                    volatile uint32_t *bk = (volatile uint32_t *)r_banks[b].ptr;
-                    uint32_t woff = CXD4132_LUT3D_BANKS[b].word_offset;
-                    uint32_t cnt  = CXD4132_LUT3D_BANKS[b].word_count;
-                    for (uint32_t i = 0; i < cnt; i++) bk[i] = snap->lut3d[woff + i];
-                }
-                armv6_dsb();
-                *wen = 0u; /* Always clear WEN */
-                armv6_dsb();
-            } else {
-                rc = -8;
+            if (m.lv.ptr) {
+                volatile uint32_t *lv = (volatile uint32_t *)m.lv.ptr;
+                for (uint32_t i = 0; i < 6u; i++) lv[2u + i] = snap->matrix_lv_raw[i];
             }
-            for (int b = 0; b < 8; b++) devmem_close_region(&r_banks[b]);
-            devmem_close_region(&r_wen);
-        } else { rc = -8; }
+            if (m.wen.ptr) isp_write_lut(&m, snap->lut3d);
+            armv6_dsb();
+            isp_mmio_unmap(&m);
+        }
     }
-
-out_unmap:
-    for (int i = 0; i < 4; i++) devmem_close_region(&rw[i]);
-out_close:
     sys_close(fd);
+    return rc;
+}
+
+/*
+ * Produce a fresh stock snapshot to compose against and to restore to later.
+ *   - `snap` in:  snapshot belonging to the currently applied look, if any (else valid = 0).
+ *   - `snap` out: fresh settled + plausible stock snapshot (valid = 0 on any error).
+ *   - `initial_wait_ms`: extra delay so a queued av-cam update can start before sampling;
+ *     two equal reads alone cannot distinguish "settled" from "not started yet".
+ * On return all writers are stock, whatever the result (unless DDR verification failed).
+ */
+static inline int isp_take_stock_snapshot(uint32_t avcam_pa, struct isp_snapshot *snap,
+                                          struct isp_snapshot *scratch, uint32_t initial_wait_ms) {
+    int have_old = (snap->magic == SNAP_MAGIC && snap->valid);
+    int rc;
+    int fd = -1;
+    uint32_t patched = 0;
+    struct devmem_region rw[ISP_BLK_COUNT];
+
+    if (!avcam_pa_in_bounds(avcam_pa)) { rc = ISP_ERR_PA; goto fail; }
+    fd = (int)sys_open("/dev/mem", SYS_O_RDONLY | SYS_O_SYNC, 0);
+    if (fd < 0) { rc = ISP_ERR_DEVMEM; goto fail; }
+    rc = isp_map_writers(fd, avcam_pa, 0, rw, &patched);
+    if (rc != ISP_OK) goto fail;
+    for (int i = 0; i < ISP_BLK_COUNT; i++) devmem_close_region(&rw[i]);
+
+    if (patched != 0u) {
+        rc = isp_restore_stock(avcam_pa, have_old ? snap : 0);
+        if (rc != ISP_OK) goto fail;
+        if (!have_old) { rc = ISP_ERR_NO_STOCK; goto fail; } /* SRAM still holds the old look */
+    }
+
+    if (initial_wait_ms) sys_sleep_ms(initial_wait_ms);
+    rc = isp_read_settled(fd, snap, scratch);
+    if (rc == ISP_OK && !isp_snapshot_usable(snap)) rc = ISP_ERR_IMPLAUSIBLE;
+    if (rc != ISP_OK) goto fail;
+    sys_close(fd);
+    return ISP_OK;
+
+fail:
+    if (fd >= 0) sys_close(fd);
+    snap->valid = 0;
     return rc;
 }
 
@@ -356,211 +587,151 @@ static inline void mat3_mul_q10_i32(const int32_t look[9], const int32_t stock[9
     }
 }
 
-static inline void mat3_mul_q10_i16(const int16_t look[9], const int16_t stock[9], int16_t out[9]) {
-    for (int r = 0; r < 3; r++) {
-        for (int c = 0; c < 3; c++) {
-            int32_t acc = 512;
-            for (int k = 0; k < 3; k++) acc += (int32_t)look[r * 3 + k] * (int32_t)stock[k * 3 + c];
-            out[r * 3 + c] = (int16_t)clamp_s13(acc >> 10);
-        }
+struct isp_readback {
+    uint32_t bad_blocks;  /* 1 << ISP_BLK_* that did not read back as written */
+    uint32_t bad_words;   /* total mismatching words */
+    uint32_t first_block; /* details of the first mismatch */
+    uint32_t first_index;
+    uint32_t first_want;
+    uint32_t first_got;
+};
+
+static inline void isp_rb_check(struct isp_readback *rb, uint32_t blk, uint32_t idx,
+                                uint32_t want, uint32_t got) {
+    if (want == got) return;
+    if (rb->bad_words == 0u) {
+        rb->first_block = blk;
+        rb->first_index = idx;
+        rb->first_want  = want;
+        rb->first_got   = got;
     }
+    rb->bad_words++;
+    rb->bad_blocks |= 1u << blk;
 }
 
 /*
  * Apply a validated `.blook` v2 to RX100 II hardware ISP SRAM (RAM-only).
- * - Pre-maps every required DDR & MMIO region before modifying anything.
- * - Captures stock snapshot on first apply if `snap` is not yet valid.
- * - Restores prior custom blocks first so switching to a look with fewer flags
- *   never leaves stale patched blocks active.
- * - Performs readback verification after a brief settle delay (H1 check).
+ * `snap` must come from isp_take_stock_snapshot() just before this call; persist it first so
+ * the look stays restorable if this process dies. Nothing is modified until every DDR and
+ * MMIO region is mapped and every check passed. ISP_OK means "written"; `rb` then tells
+ * whether every word of every enabled block still read back after the 60 ms settle.
  */
 static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
-                                  struct isp_snapshot *snap, int *out_readback_ok) {
-    if (out_readback_ok) *out_readback_ok = 0;
-    if (blook_validate(blk) != 0) return -2;
-    if (!avcam_pa_in_bounds(avcam_pa)) return -1;
+                                  const struct isp_snapshot *snap, struct isp_readback *rb) {
+    rb->bad_blocks = rb->bad_words = 0;
+    rb->first_block = rb->first_index = rb->first_want = rb->first_got = 0;
+    if (blook_validate(blk) != 0) return ISP_ERR_BLOOK;
+    if (!avcam_pa_in_bounds(avcam_pa)) return ISP_ERR_PA;
+    if (!isp_snapshot_usable(snap)) return ISP_ERR_IMPLAUSIBLE;
 
-    /* If we already have a stock snapshot, restore cleanly first (fixes H3 stale-block bug) */
-    if (snap && snap->magic == SNAP_MAGIC && snap->valid) {
-        int rrc = isp_restore_stock(avcam_pa, snap);
-        if (rrc != 0) return -12;
+    const uint32_t blocks  = isp_blocks_from_flags(blk->flags);
+    const int      compose = (blk->flags & BLOOK_MATRIX_COMPOSE) != 0u;
+    if (compose && (blocks & (1u << ISP_BLK_LV)) &&
+        (isp_snapshot_implausible(snap) & (1u << ISP_BLK_LV))) {
+        return ISP_ERR_LV_IDLE;
     }
+
+    /* Effective matrices */
+    int32_t eff_main[9];
+    int16_t eff_lv[9];
+    int32_t look[9], stock[9], tmp[9];
+    for (int i = 0; i < 9; i++) (void)isp_decode_main((uint32_t)snap->matrix_main[i], &stock[i]);
+    for (int i = 0; i < 9; i++) look[i] = blk->matrix_main[i];
+    if (compose) mat3_mul_q10_i32(look, stock, eff_main);
+    else for (int i = 0; i < 9; i++) eff_main[i] = look[i];
+    for (int i = 0; i < 9; i++) { look[i] = blk->matrix_lv[i]; stock[i] = snap->matrix_lv[i]; }
+    if (compose) mat3_mul_q10_i32(look, stock, tmp);
+    else for (int i = 0; i < 9; i++) tmp[i] = look[i];
+    for (int i = 0; i < 9; i++) eff_lv[i] = (int16_t)tmp[i];
 
     int fd = (int)sys_open("/dev/mem", SYS_O_RDWR | SYS_O_SYNC, 0);
-    if (fd < 0) return -3;
+    if (fd < 0) return ISP_ERR_DEVMEM;
 
-    int rc = 0;
-    struct devmem_region rw[4];
-    struct devmem_region r_gam = {0}, r_segs = {0}, r_mat = {0}, r_lv = {0}, r_wen = {0};
-    struct devmem_region r_banks[8];
-    const uint32_t offs[4] = {
-        RX100M2_OFF_GAMMA_WRITER, RX100M2_OFF_MAT_MAIN_WRITER,
-        RX100M2_OFF_MAT_LV_WRITER, RX100M2_OFF_LUT3D_WRITER
-    };
-    const uint8_t *sigs[4] = {
-        SIG_GAMMA_WRITER, SIG_MAT_MAIN_WRITER, SIG_MAT_LV_WRITER, SIG_LUT3D_WRITER
-    };
-    const uint32_t flag_bits[4] = {
-        BLOOK_HAS_GAMMA, BLOOK_HAS_MATRIX, BLOOK_HAS_LV_MATRIX, BLOOK_HAS_LUT3D
-    };
-    int patched[4] = {0, 0, 0, 0};
+    struct devmem_region rw[ISP_BLK_COUNT];
+    struct isp_mmio m;
+    uint32_t already = 0;
+    uint32_t lv_want[6];
+    for (int i = 0; i < 6; i++) lv_want[i] = 0;
+    int rc = isp_map_writers(fd, avcam_pa, 1, rw, &already);
+    if (rc != ISP_OK) {
+        sys_close(fd);
+        return rc;
+    }
+    if (already != 0u) { rc = ISP_ERR_NOT_STOCK; goto out_writers; }
+    rc = isp_mmio_map(fd, blocks, 1, &m);
+    if (rc != ISP_OK) goto out_writers;
 
-    for (int i = 0; i < 4; i++) { rw[i].base = 0; rw[i].map_len = 0; rw[i].ptr = 0; }
-    for (int b = 0; b < 8; b++) { r_banks[b].base = 0; r_banks[b].map_len = 0; r_banks[b].ptr = 0; }
-
-    /* Capture stock snapshot BEFORE first apply */
-    if (snap && (snap->magic != SNAP_MAGIC || !snap->valid)) {
-        if (isp_capture_snapshot(fd, snap) != 0) {
-            rc = -13;
-            goto cleanup;
+    /* The knot layout decides what the 96 gamma words mean: never overwrite, only compare */
+    if (m.segs.ptr) {
+        const volatile uint32_t *segs = (const volatile uint32_t *)m.segs.ptr;
+        for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) {
+            if (segs[i] != blk->gamma_seg_counts[i]) { rc = ISP_ERR_SEGS; goto out_mmio; }
         }
     }
 
-    /* Verify ORIL magic + pre-map all 4 writer pages + verify 32-byte signatures */
-    if (isp_verify_oril(fd, avcam_pa) != 0) { rc = -4; goto cleanup; }
-    for (int i = 0; i < 4; i++) {
-        if (devmem_open_region(fd, avcam_pa + offs[i], WRITER_SIG_LEN, 1, &rw[i]) != 0) {
-            rc = -5; goto cleanup;
-        }
-        if (check_writer_sig32(rw[i].ptr, sigs[i]) < 0) {
-            rc = -4; goto cleanup;
-        }
-    }
-
-    /* Pre-map all needed MMIO regions BEFORE patching any code */
-    if (blk->flags & BLOOK_HAS_GAMMA) {
-        if (devmem_open_region(fd, CXD4132_GAMMA_PA, CXD4132_GAMMA_WORDS * 4u, 1, &r_gam) != 0 ||
-            devmem_open_region(fd, CXD4132_GAMMA_SEGS_PA, BLOOK_GAMMA_SEG_COUNT * 4u, 1, &r_segs) != 0) {
-            rc = -14; goto cleanup;
-        }
-    }
-    if (blk->flags & BLOOK_HAS_MATRIX) {
-        if (devmem_open_region(fd, CXD4132_MAT_MAIN_PA, CXD4132_MAT_MAIN_WORDS * 4u, 1, &r_mat) != 0) {
-            rc = -15; goto cleanup;
-        }
-    }
-    if (blk->flags & BLOOK_HAS_LV_MATRIX) {
-        if (devmem_open_region(fd, CXD4132_MAT_LV_BASE_PA, 0x40u, 1, &r_lv) != 0) {
-            rc = -16; goto cleanup;
-        }
-    }
-    if (blk->flags & BLOOK_HAS_LUT3D) {
-        if (devmem_open_region(fd, CXD4132_LUT3D_WEN_PA, 4u, 1, &r_wen) != 0) {
-            rc = -17; goto cleanup;
-        }
-        for (int b = 0; b < 8; b++) {
-            if (devmem_open_region(fd, CXD4132_LUT3D_BANKS[b].phys_addr,
-                                   CXD4132_LUT3D_BANKS[b].word_count * 4u, 1, &r_banks[b]) != 0) {
-                rc = -18; goto cleanup;
-            }
+    /* 1. Patch writers; on failure un-patch them all again (SRAM is still untouched) */
+    for (int i = 0; i < ISP_BLK_COUNT; i++) {
+        if (!(blocks & (1u << i))) continue;
+        if (set_writer_patched(rw[i].ptr, isp_writer_sig(i), 1) != 0) {
+            for (int j = 0; j <= i; j++) (void)set_writer_patched(rw[j].ptr, isp_writer_sig(j), 0);
+            rc = ISP_ERR_PATCH;
+            goto out_mmio;
         }
     }
 
-    /* 1. Patch active writers atomically; roll back on any failure */
-    for (int i = 0; i < 4; i++) {
-        if (blk->flags & flag_bits[i]) {
-            if (set_writer_patched(rw[i].ptr, sigs[i], 1) != 0) {
-                rc = -20 - i;
-                goto rollback;
-            }
-            patched[i] = 1;
-        }
+    /* 2. Write SRAM */
+    if (m.gam.ptr) {
+        volatile uint32_t *gam = (volatile uint32_t *)m.gam.ptr;
+        for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) gam[i] = blk->gamma[i];
     }
-
-    /* 2. Write Gamma SRAM + verify/write segment knot-count registers */
-    if (blk->flags & BLOOK_HAS_GAMMA) {
-        volatile uint32_t *gam  = (volatile uint32_t *)r_gam.ptr;
-        volatile uint32_t *segs = (volatile uint32_t *)r_segs.ptr;
-        for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) segs[i] = blk->gamma_seg_counts[i];
-        for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++)   gam[i]  = blk->gamma[i] & 0x3FFu;
-        armv6_dsb();
-    }
-
-    /* 3. Write Main/Still 3x3 Color Matrix (optionally composed with stock matrix) */
-    int32_t eff_main[9];
-    if (blk->flags & BLOOK_HAS_MATRIX) {
-        if ((blk->flags & BLOOK_MATRIX_COMPOSE) && snap && snap->magic == SNAP_MAGIC && snap->valid) {
-            mat3_mul_q10_i32(blk->matrix_main, snap->matrix_main, eff_main);
-        } else {
-            for (int i = 0; i < 9; i++) eff_main[i] = blk->matrix_main[i];
-        }
-        volatile uint32_t *mat = (volatile uint32_t *)r_mat.ptr;
+    if (m.mat.ptr) {
+        volatile uint32_t *mat = (volatile uint32_t *)m.mat.ptr;
         for (uint32_t i = 0; i < CXD4132_MAT_MAIN_WORDS; i++) mat[i] = (uint32_t)eff_main[i];
-        armv6_dsb();
     }
-
-    /* 4. Write Live View 3x3 Color Matrix (packed 13-bit signed) */
-    int16_t eff_lv[9];
-    if (blk->flags & BLOOK_HAS_LV_MATRIX) {
-        if ((blk->flags & BLOOK_MATRIX_COMPOSE) && snap && snap->magic == SNAP_MAGIC && snap->valid) {
-            mat3_mul_q10_i16(blk->matrix_lv, snap->matrix_lv, eff_lv);
-        } else {
-            for (int i = 0; i < 9; i++) eff_lv[i] = blk->matrix_lv[i];
-        }
-        volatile uint32_t *lv = (volatile uint32_t *)r_lv.ptr;
-        for (int row = 0; row < 3; row++) {
-            uint32_t c0 = ((uint32_t)(uint16_t)eff_lv[row * 3 + 0]) & 0x1FFFu;
-            uint32_t c1 = ((uint32_t)(uint16_t)eff_lv[row * 3 + 1]) & 0x1FFFu;
-            uint32_t c2 = ((uint32_t)(uint16_t)eff_lv[row * 3 + 2]) & 0x1FFFu;
-            uint32_t reg_pair = 2u + (uint32_t)(row * 2);
-            uint32_t reg_tail = reg_pair + 1u;
-            lv[reg_pair] = (lv[reg_pair] & 0xE000E000u) | (c0 << 16) | c1;
-            lv[reg_tail] = (lv[reg_tail] & 0xE000FFFFu) | (c2 << 16);
-        }
-        armv6_dsb();
+    if (m.lv.ptr) {
+        volatile uint32_t *lv = (volatile uint32_t *)m.lv.ptr;
+        isp_pack_lv(eff_lv, lv, lv_want);
+        for (uint32_t i = 0; i < 6u; i++) lv[2u + i] = lv_want[i];
     }
+    armv6_dsb();
+    if (m.wen.ptr) isp_write_lut(&m, blk->lut3d);
 
-    /* 5. Write 8-bank Hardware 3D LUT (always clear WEN=0) */
-    if (blk->flags & BLOOK_HAS_LUT3D) {
-        volatile uint32_t *wen = (volatile uint32_t *)r_wen.ptr;
-        *wen = 1u;
-        armv6_dsb();
+    /* 3. Settle, then compare every word (masked to the bits this block owns) */
+    sys_sleep_ms(60u);
+    if (m.gam.ptr) {
+        const volatile uint32_t *gam = (const volatile uint32_t *)m.gam.ptr;
+        for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) {
+            isp_rb_check(rb, ISP_BLK_GAMMA, i, blk->gamma[i], gam[i] & 0x3FFu);
+        }
+    }
+    if (m.mat.ptr) {
+        const volatile uint32_t *mat = (const volatile uint32_t *)m.mat.ptr;
+        for (uint32_t i = 0; i < CXD4132_MAT_MAIN_WORDS; i++) {
+            isp_rb_check(rb, ISP_BLK_MAIN, i, (uint32_t)eff_main[i] & 0x1FFFu, mat[i] & 0x1FFFu);
+        }
+    }
+    if (m.lv.ptr) {
+        const volatile uint32_t *lv = (const volatile uint32_t *)m.lv.ptr;
+        for (uint32_t i = 0; i < 6u; i++) {
+            uint32_t mask = (i & 1u) ? 0x1FFF0000u : 0x1FFF1FFFu;
+            isp_rb_check(rb, ISP_BLK_LV, i, lv_want[i] & mask, lv[2u + i] & mask);
+        }
+    }
+    if (m.wen.ptr) {
         for (int b = 0; b < 8; b++) {
-            volatile uint32_t *bk = (volatile uint32_t *)r_banks[b].ptr;
+            const volatile uint32_t *bk = (const volatile uint32_t *)m.banks[b].ptr;
             uint32_t woff = CXD4132_LUT3D_BANKS[b].word_offset;
             uint32_t cnt  = CXD4132_LUT3D_BANKS[b].word_count;
-            for (uint32_t i = 0; i < cnt; i++) bk[i] = blk->lut3d[woff + i];
-        }
-        armv6_dsb();
-        *wen = 0u;
-        armv6_dsb();
-    }
-
-    /* 6. Brief settle + MMIO readback check to confirm writers did not overwrite */
-    sys_sleep_ms(60u);
-    int rb_ok = 1;
-    if (blk->flags & BLOOK_HAS_GAMMA) {
-        const volatile uint32_t *gam = (const volatile uint32_t *)r_gam.ptr;
-        if ((gam[0] & 0x3FFu) != (blk->gamma[0] & 0x3FFu) ||
-            (gam[48] & 0x3FFu) != (blk->gamma[48] & 0x3FFu) ||
-            (gam[95] & 0x3FFu) != (blk->gamma[95] & 0x3FFu)) {
-            rb_ok = 0;
+            for (uint32_t i = 0; i < cnt; i++) {
+                isp_rb_check(rb, ISP_BLK_LUT, woff + i, blk->lut3d[woff + i], bk[i] & 0x007F7F7Fu);
+            }
         }
     }
-    if (blk->flags & BLOOK_HAS_MATRIX) {
-        const volatile uint32_t *mat = (const volatile uint32_t *)r_mat.ptr;
-        if ((int32_t)mat[0] != eff_main[0] || (int32_t)mat[4] != eff_main[4]) rb_ok = 0;
-    }
-    if (out_readback_ok) *out_readback_ok = rb_ok;
-    goto cleanup;
 
-rollback:
-    for (int i = 0; i < 4; i++) {
-        if (patched[i]) (void)set_writer_patched(rw[i].ptr, sigs[i], 0);
-    }
-
-cleanup:
-    if (r_wen.ptr) {
-        *(volatile uint32_t *)r_wen.ptr = 0u; /* M1: guarantee WEN is cleared */
-        armv6_dsb();
-    }
-    for (int b = 0; b < 8; b++) devmem_close_region(&r_banks[b]);
-    devmem_close_region(&r_wen);
-    devmem_close_region(&r_lv);
-    devmem_close_region(&r_mat);
-    devmem_close_region(&r_segs);
-    devmem_close_region(&r_gam);
-    for (int i = 0; i < 4; i++) devmem_close_region(&rw[i]);
+out_mmio:
+    isp_mmio_unmap(&m);
+out_writers:
+    for (int i = 0; i < ISP_BLK_COUNT; i++) devmem_close_region(&rw[i]);
     sys_close(fd);
     return rc;
 }

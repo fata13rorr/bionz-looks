@@ -67,6 +67,18 @@ static inline long sys_call6(long nr, long a0, long a1, long a2, long a3, long a
     return r0;
 }
 
+static inline long sys_call0(long nr) {
+    register long r7 __asm__("r7") = nr;
+    register long r0 __asm__("r0") = 0;
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r7) : "memory");
+    return r0;
+}
+
+/* ARM EABI: fork=2, getpid=20, setsid=66 */
+static inline long sys_fork(void)   { return sys_call0(2); }
+static inline long sys_getpid(void) { return sys_call0(20); }
+static inline long sys_setsid(void) { return sys_call0(66); }
+
 static inline long sys_read(int fd, void *buf, uint32_t len) {
     return sys_call3(3, fd, (long)buf, (long)len);
 }
@@ -132,6 +144,9 @@ static inline void sys_exit_group(int code) {
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+static inline long sys_fork(void)   { return fork(); }
+static inline long sys_getpid(void) { return getpid(); }
+static inline long sys_setsid(void) { return setsid(); }
 static inline long sys_read(int fd, void *buf, uint32_t len) { return read(fd, buf, len); }
 static inline long sys_write(int fd, const void *buf, uint32_t len) { return write(fd, buf, len); }
 static inline long sys_open(const char *path, int flags, int mode) { return open(path, flags, mode); }
@@ -177,6 +192,16 @@ static inline void tiny_puthex_fd(int fd, uint32_t v) {
         buf[2 + i] = hex[(v >> (28 - i * 4)) & 0xFu];
     }
     (void)sys_write(fd, buf, 10);
+}
+
+static inline void tiny_putdec_fd(int fd, uint32_t v) {
+    char buf[10];
+    int i = 10;
+    do {
+        buf[--i] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    (void)sys_write(fd, buf + i, (uint32_t)(10 - i));
 }
 
 #endif /* LINUX_EABI_SYS_H */

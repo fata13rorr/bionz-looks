@@ -33,7 +33,14 @@ typedef int (*fn_set_creative_style_t)(
 static fn_set_creative_style_t g_real_set_creative_style = 0;
 static uint32_t g_avcam_pa = RX100M2_AVCAM_DEFAULT_PA;
 static int g_active_custom = 0;
-static struct isp_snapshot g_stock_snap;
+static struct isp_snapshot g_stock_snap;    /* stock state behind the active look; refreshed per apply */
+static struct isp_snapshot g_scratch_snap;  /* static: keep 2 KB off Sony's UI thread stack */
+
+/*
+ * Sony's handler only queues the ISP update (requestModelExecute). Give it a head start before
+ * sampling: two equal reads could otherwise both predate the update. Tune on hardware.
+ */
+#define QUEUED_UPDATE_WAIT_MS 200u
 
 static void log_line(const char *msg) {
     int fd = (int)sys_open("/mnt/LOOKS/bionz_looks.log",
@@ -106,8 +113,9 @@ int _ZN20WrapperCreativeStyle16setCreativeStyleEP15ViewBaseProductNS_22WRAPPER_C
 
     /* H2: Always un-patch writers BEFORE calling Sony's handler so stock ISP writes succeed */
     if (g_active_custom) {
-        if (isp_restore_stock(g_avcam_pa, &g_stock_snap) == 0) {
+        if (isp_restore_stock(g_avcam_pa, &g_stock_snap) == ISP_OK) {
             g_active_custom = 0;
+            g_stock_snap.valid = 0; /* never compose the next look with an old snapshot */
         } else {
             log_line("[bionz_looks] WARN: pre-call isp_restore_stock failed\n");
         }
@@ -130,15 +138,21 @@ int _ZN20WrapperCreativeStyle16setCreativeStyleEP15ViewBaseProductNS_22WRAPPER_C
     struct blook_v2 blk;
     if (load_blook_file(path, &blk) == 0) {
         blk.name[31] = '\0';
-        int rb_ok = 0;
-        int rc = isp_apply_blook(g_avcam_pa, &blk, &g_stock_snap, &rb_ok);
-        if (rc == 0) {
+        struct isp_readback rb;
+        int rc = isp_take_stock_snapshot(g_avcam_pa, &g_stock_snap, &g_scratch_snap,
+                                         QUEUED_UPDATE_WAIT_MS);
+        if (rc == ISP_OK) {
+            rc = isp_apply_blook(g_avcam_pa, &blk, &g_stock_snap, &rb);
+        }
+        if (rc == ISP_OK) {
             g_active_custom = 1;
             log_line("[bionz_looks] applied ");
             log_line(blk.name);
-            log_line(rb_ok ? " (rb ok)\n" : " (rb mismatch)\n");
+            log_line(rb.bad_words == 0u ? " (rb ok)\n" : " (rb mismatch)\n");
         } else {
-            log_line("[bionz_looks] REFUSED apply (sig/devmem error)\n");
+            log_line("[bionz_looks] REFUSED apply: ");
+            log_line(isp_strerror(rc));
+            log_line("\n");
         }
     }
 

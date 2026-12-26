@@ -43,9 +43,75 @@ STOCK_GAMMA_SEG_COUNTS = (2, 2, 3, 4, 4, 4, 4, 3, 3)  # sum(1 << n) == 96
 GAMMA_SEG_STARTS = (0, 8, 16, 32, 64, 128, 256, 512, 1024)
 GAMMA_SEG_WIDTHS = (8, 8, 16, 32, 64, 128, 256, 512, 1024)
 
-# Hardware 3D LUT delta scaling (1 dY step = 1/256; 1 chroma step = 0.75/256)
+# Hardware 3D LUT delta scaling:
+# - Y axis is linear: nodes at 0, 64, 128, 192, 256; 1 dY step = 1/256.
+# - Cb/Cr axes are companded in code domain [-128, +128] with 9 lattice nodes at (i-4)*32
+#   mapping to fractions (0, 55/512, 143/512, 285/512, 1.0) of full-scale chroma (+/-0.5).
+#   1 chroma delta step = 0.75 companded code units -> delta_code = (u_out - u_in) * (4/3).
 LUT_DY_SCALE = 256.0
-LUT_CHROMA_SCALE = 256.0 * (4.0 / 3.0)  # ~341.333
+LUT_CHROMA_DELTA_SCALE = 4.0 / 3.0
+CHROMA_KNOT_CODES = (0.0, 32.0, 64.0, 96.0, 128.0)
+CHROMA_KNOT_LINEAR = (0.0, 55.0 / 512.0, 143.0 / 512.0, 285.0 / 512.0, 1.0)
+
+# Fritsch-Carlson PCHIP tangents through the 5 CXD4132 companded chroma lattice knots
+def _build_chroma_pchip_tangents() -> Tuple[float, ...]:
+    sec = [
+        (CHROMA_KNOT_LINEAR[i + 1] - CHROMA_KNOT_LINEAR[i])
+        / (CHROMA_KNOT_CODES[i + 1] - CHROMA_KNOT_CODES[i])
+        for i in range(4)
+    ]
+    m = [0.0] * 5
+    m[0] = max(0.0, (3.0 * sec[0] - sec[1]) / 2.0)
+    for i in range(1, 4):
+        m[i] = 2.0 * sec[i - 1] * sec[i] / (sec[i - 1] + sec[i])
+    m[4] = (3.0 * sec[3] - sec[2]) / 2.0
+    return tuple(m)
+
+_CHROMA_PCHIP_M = _build_chroma_pchip_tangents()
+
+
+def chroma_code_to_linear(u: float) -> float:
+    """Map companded chroma code u in [-128, +128] to linear YCbCr chroma in [-0.5, +0.5]."""
+    sign = -1.0 if u < 0.0 else 1.0
+    au = clamp(abs(u), 0.0, 128.0)
+    if au <= 0.0:
+        return 0.0
+    if au >= 128.0:
+        return sign * 0.5
+    k = min(3, int(au // 32.0))
+    h = 32.0
+    t = (au - CHROMA_KNOT_CODES[k]) / h
+    t2 = t * t
+    t3 = t2 * t
+    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    h10 = t3 - 2.0 * t2 + t
+    h01 = -2.0 * t3 + 3.0 * t2
+    h11 = t3 - t2
+    frac = (
+        h00 * CHROMA_KNOT_LINEAR[k]
+        + h10 * h * _CHROMA_PCHIP_M[k]
+        + h01 * CHROMA_KNOT_LINEAR[k + 1]
+        + h11 * h * _CHROMA_PCHIP_M[k + 1]
+    )
+    return sign * 0.5 * clamp(frac, 0.0, 1.0)
+
+
+def chroma_linear_to_code(c_lin: float) -> float:
+    """Inverse of chroma_code_to_linear: map linear chroma in [-0.5, +0.5] to code in [-128, +128]."""
+    sign = -1.0 if c_lin < 0.0 else 1.0
+    target = clamp(abs(c_lin), 0.0, 0.5)
+    if target <= 0.0:
+        return 0.0
+    if target >= 0.5:
+        return sign * 128.0
+    lo, hi = 0.0, 128.0
+    for _ in range(36):
+        mid = 0.5 * (lo + hi)
+        if chroma_code_to_linear(mid) < target:
+            lo = mid
+        else:
+            hi = mid
+    return sign * 0.5 * (lo + hi)
 
 DEFAULT_SCATTER_PATH = pathlib.Path(__file__).resolve().parent / "data" / "rx100m2_scatter.json"
 
@@ -253,12 +319,19 @@ def invert_monotone_1d(xs: Sequence[float], ys: Sequence[float], y_val: float) -
 
 
 def eval_piecewise_gamma(lin_x: float, knots: Sequence[float], gamma_out: Sequence[float]) -> float:
-    """Evaluate the 96-knot hardware gamma curve on a linear input in [0, 1]."""
+    """Evaluate the 96-knot hardware gamma curve on a linear input in [0, 1].
+
+    Knot 95 sits at 1920/2048 (0.9375); inputs in (knots[95], 1.0] continue linearly with
+    the final sub-interval's slope clamped to [0, 1] rather than flattening whites.
+    """
     x = clamp(lin_x, 0.0, 1.0)
     if x <= knots[0]:
         return gamma_out[0]
     if x >= knots[-1]:
-        return gamma_out[-1]
+        dx_last = knots[-1] - knots[-2]
+        dy_last = gamma_out[-1] - gamma_out[-2]
+        t = (x - knots[-1]) / dx_last if dx_last > 0.0 else 0.0
+        return clamp(gamma_out[-1] + t * dy_last, 0.0, 1.0)
     for i in range(len(knots) - 1):
         if knots[i] <= x <= knots[i + 1]:
             dx = knots[i + 1] - knots[i]
@@ -342,15 +415,16 @@ def compile_cube(cube: CubeLUT, scatter: Sequence[int], name: str | None = None,
                 ys.append((r_det, g_det, b_det))
     mat_q10 = solve_3x3_neutral_constrained(xs, ys)
 
-    # 3. Compute 5(Y) x 9(Cb) x 9(Cr) 3D LUT residual deltas against REAL matrix-then-gamma output
+    # 3. Compute 5(Y) x 9(Cb) x 9(Cr) 3D LUT residual deltas against REAL matrix-then-gamma output.
+    #    Cb/Cr lattice nodes and deltas live in Sony's companded chroma code domain [-128, +128].
     lut3d = [0] * 405
     clipped_count = 0
     for yi in range(5):
         y_in = yi / 4.0
         for cbi in range(9):
-            cb_in = (cbi - 4) / 8.0
+            cb_in = chroma_code_to_linear((cbi - 4) * 32.0)
             for cri in range(9):
-                cr_in = (cri - 4) / 8.0
+                cr_in = chroma_code_to_linear((cri - 4) * 32.0)
                 r_in, g_in, b_in = ycbcr_to_rgb(y_in, cb_in, cr_in)
 
                 # Target from .cube
@@ -368,8 +442,8 @@ def compile_cube(cube: CubeLUT, scatter: Sequence[int], name: str | None = None,
                 yb, cbb, crb = rgb_to_ycbcr(rg, gg, bg)
 
                 dy = (yt - yb) * LUT_DY_SCALE
-                dcb = (cbt - cbb) * LUT_CHROMA_SCALE
-                dcr = (crt - crb) * LUT_CHROMA_SCALE
+                dcb = (chroma_linear_to_code(cbt) - chroma_linear_to_code(cbb)) * LUT_CHROMA_DELTA_SCALE
+                dcr = (chroma_linear_to_code(crt) - chroma_linear_to_code(crb)) * LUT_CHROMA_DELTA_SCALE
 
                 word, clipped = pack_lut3d_word(dy, dcb, dcr)
                 if clipped:
@@ -452,7 +526,7 @@ def make_parametric_recipe(spec: dict, scatter: Sequence[int]) -> dict:
     if spec.get("compose_matrix", True) and (flags & (BLOOK_HAS_MATRIX | BLOOK_HAS_LV_MATRIX)):
         flags |= BLOOK_MATRIX_COMPOSE
 
-    # Optional 3D LUT chroma/luma tuning using true hardware node scale: (i - 4) * 32 * (4/3)
+    # Optional 3D LUT chroma/luma tuning using CXD4132 companded chroma nodes
     lut3d = [0] * 405
     clipped_count = 0
     if "lut3d_tune" in spec:
@@ -464,15 +538,20 @@ def make_parametric_recipe(spec: dict, scatter: Sequence[int]) -> dict:
         hi_cb = float(t.get("highlight_cb", 0.0))
         hi_cr = float(t.get("highlight_cr", 0.0))
         dy_bias = float(t.get("dy_bias", 0.0))
-        node_step = 32.0 * (4.0 / 3.0)  # H6: true CXD4132 chroma node step
         for yi in range(5):
             yf = yi / 4.0
             for cbi in range(9):
-                cb_in = (cbi - 4) * node_step
+                u_cb = (cbi - 4) * 32.0
+                cb_lin = chroma_code_to_linear(u_cb)
+                u_cb_out = chroma_linear_to_code(clamp(cb_lin * cb_gain, -0.5, 0.5))
+                dcb_gain = (u_cb_out - u_cb) * LUT_CHROMA_DELTA_SCALE
                 for cri in range(9):
-                    cr_in = (cri - 4) * node_step
-                    dcb = cb_in * (cb_gain - 1.0) + (1.0 - yf) * shadow_cb + yf * hi_cb
-                    dcr = cr_in * (cr_gain - 1.0) + (1.0 - yf) * shadow_cr + yf * hi_cr
+                    u_cr = (cri - 4) * 32.0
+                    cr_lin = chroma_code_to_linear(u_cr)
+                    u_cr_out = chroma_linear_to_code(clamp(cr_lin * cr_gain, -0.5, 0.5))
+                    dcr_gain = (u_cr_out - u_cr) * LUT_CHROMA_DELTA_SCALE
+                    dcb = dcb_gain + (1.0 - yf) * shadow_cb + yf * hi_cb
+                    dcr = dcr_gain + (1.0 - yf) * shadow_cr + yf * hi_cr
                     word, clipped = pack_lut3d_word(dy_bias, dcb, dcr)
                     if clipped:
                         clipped_count += 1
@@ -529,6 +608,48 @@ def serialize_blook(look: dict) -> bytes:
     body += struct.pack("<I", crc)
     assert len(body) == 2144, f"Unexpected blook v2 size: {len(body)}"
     return bytes(body)
+
+
+def deserialize_blook(blob: bytes) -> dict:
+    """Parse and validate a 2,144-byte `BLOK` v2 binary back into a look dict."""
+    if len(blob) != 2144:
+        raise ValueError(f"Expected 2144-byte .blook v2 file, got {len(blob)}")
+    magic, version, flags, raw_name = struct.unpack_from("<4sII32s", blob, 0)
+    if magic != BLOOK_MAGIC:
+        raise ValueError(f"Bad .blook magic: {magic!r}")
+    if version != BLOOK_VERSION:
+        raise ValueError(f"Unsupported .blook version: {version} (expected {BLOOK_VERSION})")
+    expected_crc = zlib.crc32(blob[:-4]) & 0xFFFFFFFF
+    actual_crc = struct.unpack_from("<I", blob, 2140)[0]
+    if actual_crc != expected_crc:
+        raise ValueError(f"CRC32 mismatch: got 0x{actual_crc:08x}, expected 0x{expected_crc:08x}")
+
+    off = 44
+    seg_counts = list(struct.unpack_from("<9I", blob, off))
+    off += 36
+    gamma = list(struct.unpack_from("<96I", blob, off))
+    off += 384
+    matrix_main = list(struct.unpack_from("<9i", blob, off))
+    off += 36
+    lv_vals = struct.unpack_from("<9hH", blob, off)
+    matrix_lv = list(lv_vals[:9])
+    off += 20
+    lut3d = list(struct.unpack_from("<405I", blob, off))
+    off += 1620
+    assert off == 2140
+
+    name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    look = {
+        "name": name,
+        "flags": flags,
+        "gamma_seg_counts": seg_counts,
+        "gamma": gamma,
+        "matrix_main": matrix_main,
+        "matrix_lv": matrix_lv,
+        "lut3d": lut3d,
+    }
+    validate_look_dict(look)
+    return look
 
 
 def main() -> None:

@@ -98,6 +98,35 @@ class TestCubeToBlookV2(unittest.TestCase):
         # Ensure all 5 valid custom slots are populated
         self.assertEqual(seen_slots, ctb.VALID_CUSTOM_STYLE_SLOTS)
 
+    def test_identity_cube_produces_zero_lut_residuals(self) -> None:
+        n = 5
+        table = [(r / (n - 1), g / (n - 1), b / (n - 1)) for b in range(n) for g in range(n) for r in range(n)]
+        cube = ctb.CubeLUT(n, table, title="Identity")
+        look = ctb.compile_cube(cube, self.scatter)
+        self.assertEqual(look["matrix_main"], [1024, 0, 0, 0, 1024, 0, 0, 0, 1024])
+        nonzero = [w for w in look["lut3d"] if w != 0]
+        self.assertEqual(len(nonzero), 0)
+
+    def test_chroma_companding_knots_and_roundtrip(self) -> None:
+        expected = [(0, 0.0), (32, 55 / 1024), (64, 143 / 1024), (96, 285 / 1024), (128, 0.5)]
+        for code, lin in expected:
+            self.assertAlmostEqual(ctb.chroma_code_to_linear(code), lin, places=6)
+            self.assertAlmostEqual(ctb.chroma_code_to_linear(-code), -lin, places=6)
+            self.assertAlmostEqual(ctb.chroma_linear_to_code(lin), code, places=4)
+            self.assertAlmostEqual(ctb.chroma_linear_to_code(-lin), -code, places=4)
+
+    def test_deserialize_blook_roundtrip_and_crc(self) -> None:
+        specs = json.loads((ROOT / "presets" / "recipes.json").read_text(encoding="utf-8"))
+        look = ctb.make_parametric_recipe(specs[4], self.scatter)
+        blob = ctb.serialize_blook(look)
+        decoded = ctb.deserialize_blook(blob)
+        self.assertEqual(decoded, look)
+
+        bad = bytearray(blob)
+        bad[50] ^= 0xFF
+        with self.assertRaises(ValueError):
+            ctb.deserialize_blook(bytes(bad))
+
     def test_unknown_cube_keyword_reports_line_number(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = pathlib.Path(td) / "bad.cube"

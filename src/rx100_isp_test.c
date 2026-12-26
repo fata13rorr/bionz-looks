@@ -540,7 +540,7 @@ static int do_stop(uint32_t pa) {
         rx100_input_release_all(&inp);
         struct osd_ctx osd;
         if (osd_open(&osd, inp.fb_pa[0], inp.fb_pa[1]) == 0) {
-            if (osd.fb[0][0] == COL_TRANSPARENT) {
+            if ((osd.fb[0][240u * OSD_WIDTH + 120u] & 0xFu) == 0u) {
                 osd_clear_menu(&osd);
                 osd_clear_pill(&osd);
             }
@@ -710,9 +710,16 @@ static int do_hud(uint32_t pa) {
     int pill_drawn = 0;
 
     for (;;) {
-        /* Live View heuristic: transparent left-mid margin in both buffers (not USB / MENU) */
-        int is_liveview = ((osd.fb[0][240u * OSD_WIDTH + 10u] & 0xFu) == 0u &&
-                           (osd.fb[1][240u * OSD_WIDTH + 10u] & 0xFu) == 0u);
+        /*
+         * Live View detection: check pixel (120, 240) — inside 4:3/3:2/16:9 live frame,
+         * outside 4:3 left pillarbox (x=0..80) and outside our menu (MENU_X=146).
+         * Transparent in Live View; opaque black/gray on USB Mode and Sony full-screen MENU.
+         */
+        int is_liveview = ((osd.fb[0][240u * OSD_WIDTH + 120u] & 0xFu) == 0u ||
+                           (osd.fb[1][240u * OSD_WIDTH + 120u] & 0xFu) == 0u) &&
+                          ((osd.fb[0][240u * OSD_WIDTH + 520u] & 0xFu) == 0u ||
+                           (osd.fb[1][240u * OSD_WIDTH + 520u] & 0xFu) == 0u);
+        /* Note: if BOTH buffers are opaque at (120,240) OR (520,240), Sony is on USB/MENU screen. */
 
         uint32_t del  = rx100_input_status(&inp, KSLOT_DELETE);
         uint32_t fw   = rx100_input_status(&inp, KSLOT_5WAY);
@@ -827,15 +834,19 @@ static int do_hud(uint32_t pa) {
                     pill_drawn = 1;
                 }
                 tiny_puts_fd(log, "menu auto-close\n");
-            } else if ((tick % 3u) == 0u) {
-                /* Keep menu crisp over Sony's periodic OSD refreshes */
-                osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
+            } else {
+                /* Only re-blit a plane if Sony overwrote part of our menu (zero flicker!) */
+                osd_refresh_menu_if_dirty(&osd);
             }
         } else {
-            /* Keep compact top-center pill visible in Live View while a film look is active */
-            if (is_liveview && !in_playback && active_idx > 0 && (tick % 8u) == 0u) {
-                osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
-                pill_drawn = 1;
+            /* Keep compact top-center pill visible without flicker */
+            if (is_liveview && !in_playback && active_idx > 0) {
+                if (!pill_drawn) {
+                    osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
+                    pill_drawn = 1;
+                } else if ((tick % 4u) == 0u) {
+                    osd_refresh_pill_if_dirty(&osd);
+                }
             }
             /* Self-heal ISP SRAM if camera woke from sleep or returned from Playback */
             if (active_custom && is_liveview && (tick % 35u) == 0u) {

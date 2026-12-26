@@ -4,15 +4,13 @@
 /*
  * Zero-libc 640x480 RGBA4444 OSD Overlay & Film Picker Menu for Sony DSC-RX100M2.
  *
+ * Uses off-screen shadow buffers (menu_buf + pill_buf) + 32-bit word blitting and
+ * sentinel-pixel dirty checking so the menu and HUD pill are 100% FLICKER-FREE!
+ *
  * Verified live on RX100 II v1.10:
  *   - Double-buffered 640x480 16-bpp RGBA4444 planes mapped by im.elf via /dev/stream
  *     (default PAs: 0x866F0000 and 0x86786000, size 0x96000 = 614,400 bytes each).
  *   - Pixel encoding: R[15:12] | G[11:8] | B[7:4] | A[3:0]
- *       0x0000 = fully transparent (shows live viewfinder video)
- *       0x000F = opaque black
- *       0xFFFF = opaque white
- *       0xE60F = Sony signature orange
- *       0x111C = translucent dark glass (75% opacity)
  */
 
 #include <stdint.h>
@@ -39,7 +37,7 @@
 #define COL_PILL_BG     0x111Bu
 #define COL_PILL_ACCENT 0xE60Fu
 
-/* Menu & HUD badge bounding boxes (placed away from Sony's Live View icons) */
+/* Menu & HUD badge bounding boxes (even x & width for fast 32-bit blits) */
 #define MENU_X          146u
 #define MENU_Y          46u
 #define MENU_W          348u
@@ -56,6 +54,10 @@ struct osd_ctx {
     uint16_t *fb[2];
     int count;
 };
+
+/* Off-screen shadow buffers so we NEVER flash background over text in the live framebuffer */
+static uint16_t g_menu_buf[MENU_W * MENU_H];
+static uint16_t g_pill_buf[PILL_W * PILL_H];
 
 static inline int osd_open(struct osd_ctx *ctx, uint32_t fb0_pa, uint32_t fb1_pa) {
     ctx->mem_fd = -1;
@@ -99,26 +101,24 @@ static inline void osd_close(struct osd_ctx *ctx) {
     }
 }
 
-static inline void osd_fill_rect(struct osd_ctx *ctx, uint32_t x, uint32_t y,
-                                 uint32_t w, uint32_t h, uint16_t col) {
-    if (x >= OSD_WIDTH || y >= OSD_HEIGHT) return;
-    if (x + w > OSD_WIDTH)  w = OSD_WIDTH - x;
-    if (y + h > OSD_HEIGHT) h = OSD_HEIGHT - y;
-    for (int b = 0; b < ctx->count; b++) {
-        volatile uint16_t *fb = ctx->fb[b];
-        for (uint32_t r = 0; r < h; r++) {
-            volatile uint16_t *row = fb + (y + r) * OSD_WIDTH + x;
-            for (uint32_t c = 0; c < w; c++) row[c] = col;
-        }
+static inline void buf_fill_rect(uint16_t *buf, uint32_t bw, uint32_t bh,
+                                 uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint16_t col) {
+    if (x >= bw || y >= bh) return;
+    if (x + w > bw) w = bw - x;
+    if (y + h > bh) h = bh - y;
+    for (uint32_t r = 0; r < h; r++) {
+        uint16_t *row = buf + (y + r) * bw + x;
+        for (uint32_t c = 0; c < w; c++) row[c] = col;
     }
 }
 
-static inline void osd_stroke_rect(struct osd_ctx *ctx, uint32_t x, uint32_t y,
-                                   uint32_t w, uint32_t h, uint32_t t, uint16_t col) {
-    osd_fill_rect(ctx, x, y, w, t, col);
-    osd_fill_rect(ctx, x, y + h - t, w, t, col);
-    osd_fill_rect(ctx, x, y, t, h, col);
-    osd_fill_rect(ctx, x + w - t, y, t, h, col);
+static inline void buf_stroke_rect(uint16_t *buf, uint32_t bw, uint32_t bh,
+                                   uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                                   uint32_t t, uint16_t col) {
+    buf_fill_rect(buf, bw, bh, x, y, w, t, col);
+    buf_fill_rect(buf, bw, bh, x, y + h - t, w, t, col);
+    buf_fill_rect(buf, bw, bh, x, y, t, h, col);
+    buf_fill_rect(buf, bw, bh, x + w - t, y, t, h, col);
 }
 
 /* Compact 5x7 uppercase/digit/symbol bitmap font (5 columns per glyph, bit0=top..bit6=bottom) */
@@ -195,8 +195,9 @@ static inline void font5x7_glyph(char ch, uint8_t cols[5]) {
     for (int i = 0; i < 5; i++) cols[i] = p[i];
 }
 
-static inline void osd_draw_text(struct osd_ctx *ctx, uint32_t x, uint32_t y,
-                                 const char *s, uint32_t scale, uint16_t col) {
+static inline void buf_draw_text(uint16_t *buf, uint32_t bw, uint32_t bh,
+                                 uint32_t x, uint32_t y, const char *s,
+                                 uint32_t scale, uint16_t col) {
     uint32_t cx = x;
     for (; *s; s++) {
         uint8_t glyph[5];
@@ -206,7 +207,7 @@ static inline void osd_draw_text(struct osd_ctx *ctx, uint32_t x, uint32_t y,
             if (!bits) continue;
             for (uint32_t gy = 0; gy < 7; gy++) {
                 if (bits & (1u << gy)) {
-                    osd_fill_rect(ctx, cx + gx * scale, y + gy * scale, scale, scale, col);
+                    buf_fill_rect(buf, bw, bh, cx + gx * scale, y + gy * scale, scale, scale, col);
                 }
             }
         }
@@ -214,66 +215,125 @@ static inline void osd_draw_text(struct osd_ctx *ctx, uint32_t x, uint32_t y,
     }
 }
 
-static inline void osd_clear_menu(struct osd_ctx *ctx) {
-    osd_fill_rect(ctx, MENU_X, MENU_Y, MENU_W, MENU_H, COL_TRANSPARENT);
+/* Fast 32-bit word blit from off-screen shadow buffer to one OSD plane (zero flicker) */
+static inline void osd_blit_plane(struct osd_ctx *ctx, int plane,
+                                  uint32_t dst_x, uint32_t dst_y,
+                                  const uint16_t *src, uint32_t w, uint32_t h) {
+    if (plane < 0 || plane >= ctx->count) return;
+    volatile uint32_t *fb32 = (volatile uint32_t *)ctx->fb[plane];
+    const uint32_t *src32 = (const uint32_t *)src;
+    uint32_t w32 = w >> 1;
+    uint32_t dx32 = dst_x >> 1;
+    for (uint32_t r = 0; r < h; r++) {
+        volatile uint32_t *d = fb32 + (dst_y + r) * (OSD_WIDTH >> 1) + dx32;
+        const uint32_t *s = src32 + r * w32;
+        for (uint32_t c = 0; c < w32; c++) d[c] = s[c];
+    }
     armv6_dsb();
+}
+
+static inline void osd_clear_rect(struct osd_ctx *ctx, uint32_t x, uint32_t y,
+                                  uint32_t w, uint32_t h) {
+    uint32_t w32 = w >> 1;
+    uint32_t dx32 = x >> 1;
+    for (int b = 0; b < ctx->count; b++) {
+        volatile uint32_t *fb32 = (volatile uint32_t *)ctx->fb[b];
+        for (uint32_t r = 0; r < h; r++) {
+            volatile uint32_t *d = fb32 + (y + r) * (OSD_WIDTH >> 1) + dx32;
+            for (uint32_t c = 0; c < w32; c++) d[c] = 0u;
+        }
+    }
+    armv6_dsb();
+}
+
+static inline void osd_clear_menu(struct osd_ctx *ctx) {
+    osd_clear_rect(ctx, MENU_X, MENU_Y, MENU_W, MENU_H);
 }
 
 static inline void osd_clear_pill(struct osd_ctx *ctx) {
-    osd_fill_rect(ctx, PILL_X, PILL_Y, PILL_W, PILL_H, COL_TRANSPARENT);
-    armv6_dsb();
+    osd_clear_rect(ctx, PILL_X, PILL_Y, PILL_W, PILL_H);
 }
 
-/* Draw sleek compact top-center Film Simulation pill badge */
-static inline void osd_draw_pill(struct osd_ctx *ctx, const char *look_name) {
-    osd_fill_rect(ctx, PILL_X, PILL_Y, PILL_W, PILL_H, COL_PILL_BG);
-    osd_fill_rect(ctx, PILL_X, PILL_Y, 4u, PILL_H, COL_PILL_ACCENT);
-    osd_stroke_rect(ctx, PILL_X, PILL_Y, PILL_W, PILL_H, 1u, COL_BORDER);
+/* Render compact top-center Film Simulation pill into shadow buffer and blit to both planes */
+static inline void osd_render_pill_buf(const char *look_name) {
+    buf_fill_rect(g_pill_buf, PILL_W, PILL_H, 0u, 0u, PILL_W, PILL_H, COL_PILL_BG);
+    buf_fill_rect(g_pill_buf, PILL_W, PILL_H, 0u, 0u, 4u, PILL_H, COL_PILL_ACCENT);
+    buf_stroke_rect(g_pill_buf, PILL_W, PILL_H, 0u, 0u, PILL_W, PILL_H, 1u, COL_BORDER);
     uint32_t len = tiny_strlen(look_name);
     if (len > 20u) len = 20u;
     uint32_t tw = len * 12u;
-    uint32_t tx = PILL_X + 6u + ((PILL_W - 8u > tw) ? (PILL_W - 8u - tw) / 2u : 0u);
-    osd_draw_text(ctx, tx, PILL_Y + 6u, look_name, 2u, COL_WHITE);
-    armv6_dsb();
+    uint32_t tx = 6u + ((PILL_W - 8u > tw) ? (PILL_W - 8u - tw) / 2u : 0u);
+    buf_draw_text(g_pill_buf, PILL_W, PILL_H, tx, 6u, look_name, 2u, COL_WHITE);
 }
 
-/* Draw centered translucent Film Picker Menu (up to 13 looks visible at once) */
-static inline void osd_draw_menu(struct osd_ctx *ctx, const char *const *names,
-                                 int count, int cursor, int active_idx) {
-    /* Main dark glass panel */
-    osd_fill_rect(ctx, MENU_X, MENU_Y, MENU_W, MENU_H, COL_GLASS_BG);
-    /* Top accent bar & header */
-    osd_fill_rect(ctx, MENU_X, MENU_Y, MENU_W, 3u, COL_ORANGE);
-    osd_fill_rect(ctx, MENU_X, MENU_Y + 3u, MENU_W, 32u, COL_HEADER_BG);
-    osd_draw_text(ctx, MENU_X + 14u, MENU_Y + 12u, "BIONZ LOOKS", 2u, COL_WHITE);
-    osd_draw_text(ctx, MENU_X + 242u, MENU_Y + 15u, "RX100 II", 1u, COL_ORANGE);
+static inline void osd_draw_pill(struct osd_ctx *ctx, const char *look_name) {
+    osd_render_pill_buf(look_name);
+    for (int b = 0; b < ctx->count; b++) {
+        osd_blit_plane(ctx, b, PILL_X, PILL_Y, g_pill_buf, PILL_W, PILL_H);
+    }
+}
 
-    /* Rows: 13 items x 24px = 312px (y = MENU_Y + 40 .. MENU_Y + 352) */
-    uint32_t row_y0 = MENU_Y + 40u;
+/* Re-blit pill ONLY onto a plane where Sony overwrote our sentinel pixels (zero flicker!) */
+static inline void osd_refresh_pill_if_dirty(struct osd_ctx *ctx) {
+    for (int b = 0; b < ctx->count; b++) {
+        volatile uint16_t *fb = ctx->fb[b];
+        if (fb[(PILL_Y + 4u) * OSD_WIDTH + (PILL_X + 2u)] != COL_PILL_ACCENT ||
+            fb[(PILL_Y + PILL_H - 1u) * OSD_WIDTH + (PILL_X + PILL_W / 2u)] != COL_BORDER) {
+            osd_blit_plane(ctx, b, PILL_X, PILL_Y, g_pill_buf, PILL_W, PILL_H);
+        }
+    }
+}
+
+/* Render centered translucent Film Picker Menu into shadow buffer and blit atomically */
+static inline void osd_render_menu_buf(const char *const *names, int count,
+                                       int cursor, int active_idx) {
+    buf_fill_rect(g_menu_buf, MENU_W, MENU_H, 0u, 0u, MENU_W, MENU_H, COL_GLASS_BG);
+    buf_fill_rect(g_menu_buf, MENU_W, MENU_H, 0u, 0u, MENU_W, 3u, COL_ORANGE);
+    buf_fill_rect(g_menu_buf, MENU_W, MENU_H, 0u, 3u, MENU_W, 32u, COL_HEADER_BG);
+    buf_draw_text(g_menu_buf, MENU_W, MENU_H, 14u, 12u, "BIONZ LOOKS", 2u, COL_WHITE);
+    buf_draw_text(g_menu_buf, MENU_W, MENU_H, 242u, 15u, "RX100 II", 1u, COL_ORANGE);
+
+    uint32_t row_y0 = 40u;
     uint32_t row_h = 24u;
     for (int i = 0; i < count && i < 13; i++) {
         uint32_t ry = row_y0 + (uint32_t)i * row_h;
         int is_cur = (i == cursor);
         int is_act = (i == active_idx);
         if (is_cur) {
-            osd_fill_rect(ctx, MENU_X + 8u, ry, MENU_W - 16u, row_h - 2u, COL_ORANGE_SEL);
-            osd_draw_text(ctx, MENU_X + 14u, ry + 4u, ">", 2u, COL_WHITE);
+            buf_fill_rect(g_menu_buf, MENU_W, MENU_H, 8u, ry, MENU_W - 16u, row_h - 2u, COL_ORANGE_SEL);
+            buf_draw_text(g_menu_buf, MENU_W, MENU_H, 14u, ry + 4u, ">", 2u, COL_WHITE);
         }
         if (is_act) {
-            osd_draw_text(ctx, MENU_X + 318u, ry + 4u, "*", 2u, is_cur ? COL_WHITE : COL_GOLD);
+            buf_draw_text(g_menu_buf, MENU_W, MENU_H, 318u, ry + 4u, "*", 2u, is_cur ? COL_WHITE : COL_GOLD);
         }
         uint16_t tcol = is_cur ? COL_WHITE : (is_act ? COL_GOLD : COL_TEXT);
-        osd_draw_text(ctx, MENU_X + 32u, ry + 4u, names[i], 2u, tcol);
+        buf_draw_text(g_menu_buf, MENU_W, MENU_H, 32u, ry + 4u, names[i], 2u, tcol);
     }
 
-    /* Footer controls bar */
-    uint32_t fy = MENU_Y + MENU_H - 28u;
-    osd_fill_rect(ctx, MENU_X, fy, MENU_W, 28u, COL_FOOTER_BG);
-    osd_draw_text(ctx, MENU_X + 14u, fy + 10u, "UP/DN:LOOK   OK:KEEP   ?:CLOSE", 1u, COL_MUTED);
+    uint32_t fy = MENU_H - 28u;
+    buf_fill_rect(g_menu_buf, MENU_W, MENU_H, 0u, fy, MENU_W, 28u, COL_FOOTER_BG);
+    buf_draw_text(g_menu_buf, MENU_W, MENU_H, 14u, fy + 10u, "UP/DN:LOOK   OK:KEEP   ?:CLOSE", 1u, COL_MUTED);
+    buf_stroke_rect(g_menu_buf, MENU_W, MENU_H, 0u, 0u, MENU_W, MENU_H, 2u, COL_BORDER);
+}
 
-    /* Outer border */
-    osd_stroke_rect(ctx, MENU_X, MENU_Y, MENU_W, MENU_H, 2u, COL_BORDER);
-    armv6_dsb();
+static inline void osd_draw_menu(struct osd_ctx *ctx, const char *const *names,
+                                 int count, int cursor, int active_idx) {
+    osd_render_menu_buf(names, count, cursor, active_idx);
+    for (int b = 0; b < ctx->count; b++) {
+        osd_blit_plane(ctx, b, MENU_X, MENU_Y, g_menu_buf, MENU_W, MENU_H);
+    }
+}
+
+/* Re-blit menu ONLY onto a plane where Sony overwrote sentinel pixels (100% flicker-free!) */
+static inline void osd_refresh_menu_if_dirty(struct osd_ctx *ctx) {
+    for (int b = 0; b < ctx->count; b++) {
+        volatile uint16_t *fb = ctx->fb[b];
+        if (fb[(MENU_Y + 2u) * OSD_WIDTH + (MENU_X + 20u)] != COL_ORANGE ||
+            fb[(MENU_Y + MENU_H - 1u) * OSD_WIDTH + (MENU_X + MENU_W / 2u)] != COL_BORDER ||
+            fb[(MENU_Y + 120u) * OSD_WIDTH + (MENU_X + 4u)] != COL_GLASS_BG) {
+            osd_blit_plane(ctx, b, MENU_X, MENU_Y, g_menu_buf, MENU_W, MENU_H);
+        }
+    }
 }
 
 #endif /* OSD_HUD_H */

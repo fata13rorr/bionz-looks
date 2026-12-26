@@ -384,7 +384,8 @@ class PmcaSenserAdapter:
         self._cam.setTerminalEnable(True)
         try:
             marker = "__BL_DONE__"
-            payload = f"{command}; echo {marker}\n".encode("ascii")
+            # Split marker with empty quotes so ash's command echo doesn't trip the terminator
+            payload = f"{command}; echo __BL_\"\"DONE__\n".encode("ascii")
             for i in range(0, len(payload), 0x40):
                 self._dev.writeTerminal(payload[i : i + 0x40])
             buf = bytearray()

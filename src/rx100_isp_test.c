@@ -3,13 +3,15 @@
  * for Sony DSC-RX100M2 (v1.10) over pmca-console serviceshell.
  *
  * Usage:
- *   rx100_isp_test probe   [avcam_pa_hex]   (100% read-only: checks sigs & dumps live SRAM)
- *   rx100_isp_test apply   <file.blook> [avcam_pa_hex]
- *   rx100_isp_test restore [avcam_pa_hex]
+ *   rx100_isp_test probe   [avcam_pa_hex]              (100% read-only; saves stock snapshot)
+ *   rx100_isp_test apply   <file.blook> [avcam_pa_hex] (RAM-only; verifies 32B sigs + readback)
+ *   rx100_isp_test restore [avcam_pa_hex]              (un-patches writers & restores stock SRAM)
  */
 
 #include <stdint.h>
 #include "isp_engine.h"
+
+#define STOCK_SNAP_PATH "/tmp/rx100_stock_isp.bin"
 
 static int str_eq(const char *a, const char *b) {
     while (*a && *b && *a == *b) { a++; b++; }
@@ -36,11 +38,20 @@ static int do_probe(uint32_t avcam_pa) {
     tiny_puthex_fd(1, avcam_pa);
     tiny_puts_fd(1, "\n");
 
+    if (!avcam_pa_in_bounds(avcam_pa)) {
+        tiny_puts_fd(2, "ERROR: avcam_pa must be 4KB-aligned inside memrsv [0x82D90000..0x83D84000]\n");
+        return 1;
+    }
+
     int fd = (int)sys_open("/dev/mem", SYS_O_RDONLY | SYS_O_SYNC, 0);
     if (fd < 0) {
         tiny_puts_fd(2, "ERROR: failed to open /dev/mem (need root)\n");
         return 1;
     }
+
+    int oril_rc = isp_verify_oril(fd, avcam_pa);
+    tiny_puts_fd(1, "  ORIL header @ +0x04: ");
+    tiny_puts_fd(1, (oril_rc == 0) ? "OK (ORIL)\n" : "MISMATCH\n");
 
     int states[4];
     int ok = isp_verify_all_writers(fd, avcam_pa, states);
@@ -49,34 +60,79 @@ static int do_probe(uint32_t avcam_pa) {
         tiny_puts_fd(1, "  ");
         tiny_puts_fd(1, names[i]);
         tiny_puts_fd(1, ": ");
-        if (states[i] == 0) tiny_puts_fd(1, "OK (stock v1.10)\n");
+        if (states[i] == 0) tiny_puts_fd(1, "OK (stock v1.10 32B sig)\n");
         else if (states[i] == 1) tiny_puts_fd(1, "OK (patched bx lr)\n");
         else tiny_puts_fd(1, "MISMATCH\n");
     }
 
-    /* Read first 8 words of live Gamma SRAM (0xF4015300) */
-    void *base = 0; uint32_t mlen = 0;
-    volatile uint32_t *gam = (volatile uint32_t *)devmem_map(fd, CXD4132_GAMMA_PA, 32u, 0, &base, &mlen);
-    if (gam) {
-        tiny_puts_fd(1, "  Gamma[0..7] @ 0xF4015300:");
-        for (int i = 0; i < 8; i++) {
+    /* Dump full live ISP registers (M4 calibration capture) */
+    struct isp_snapshot snap;
+    if (isp_capture_snapshot(fd, &snap) == 0) {
+        tiny_puts_fd(1, "  GammaSegs[0..8] @ 0xF4015494:");
+        for (int i = 0; i < 9; i++) {
             tiny_puts_fd(1, " ");
-            tiny_puthex_fd(1, gam[i]);
+            tiny_puthex_fd(1, snap.gamma_segs[i]);
         }
         tiny_puts_fd(1, "\n");
-        sys_munmap(base, mlen);
-    }
 
-    /* Read Main 3x3 Matrix (0xF401550C) */
-    volatile uint32_t *mat = (volatile uint32_t *)devmem_map(fd, CXD4132_MAT_MAIN_PA, 36u, 0, &base, &mlen);
-    if (mat) {
+        /* Sample gamma knots at segment boundaries (0,4,8,16,32,48,64,80,88,95) */
+        const uint32_t gidx[10] = {0, 4, 8, 16, 32, 48, 64, 80, 88, 95};
+        tiny_puts_fd(1, "  Gamma samples (0,4,8,16,32,48,64,80,88,95):");
+        for (int i = 0; i < 10; i++) {
+            tiny_puts_fd(1, " ");
+            tiny_puthex_fd(1, snap.gamma[gidx[i]]);
+        }
+        tiny_puts_fd(1, "\n");
+
         tiny_puts_fd(1, "  MainMatrix[0..8] @ 0xF401550C:");
         for (int i = 0; i < 9; i++) {
             tiny_puts_fd(1, " ");
-            tiny_puthex_fd(1, mat[i]);
+            tiny_puthex_fd(1, (uint32_t)snap.matrix_main[i]);
         }
         tiny_puts_fd(1, "\n");
-        sys_munmap(base, mlen);
+
+        tiny_puts_fd(1, "  LVMatrixRaw[0..5] @ 0xF401C308:");
+        for (int i = 0; i < 6; i++) {
+            tiny_puts_fd(1, " ");
+            tiny_puthex_fd(1, snap.matrix_lv_raw[i]);
+        }
+        tiny_puts_fd(1, "\n");
+
+        tiny_puts_fd(1, "  LUT3D[0..7]:");
+        for (int i = 0; i < 8; i++) {
+            tiny_puts_fd(1, " ");
+            tiny_puthex_fd(1, snap.lut3d[i]);
+        }
+        tiny_puts_fd(1, "\n");
+
+        /* Save stock snapshot only if all writers are currently stock */
+        if (ok == 0 && states[0] == 0 && states[1] == 0 && states[2] == 0 && states[3] == 0) {
+            if (save_snapshot_file(STOCK_SNAP_PATH, &snap) == 0) {
+                tiny_puts_fd(1, "  Saved stock ISP snapshot -> " STOCK_SNAP_PATH "\n");
+            }
+        }
+    }
+
+    /* Dump Gamma control (0xF4015480) and LUT3D status/WEN (0xF4015D00..40) */
+    struct devmem_region r_ctrl = {0}, r_lstat = {0};
+    if (devmem_open_region(fd, CXD4132_GAMMA_CTRL_PA, 0x40u, 0, &r_ctrl) == 0) {
+        const volatile uint32_t *c = (const volatile uint32_t *)r_ctrl.ptr;
+        tiny_puts_fd(1, "  GammaCtrl (0xF4015480 +0,+4,+8,+38):");
+        tiny_puts_fd(1, " "); tiny_puthex_fd(1, c[0]);
+        tiny_puts_fd(1, " "); tiny_puthex_fd(1, c[1]);
+        tiny_puts_fd(1, " "); tiny_puthex_fd(1, c[2]);
+        tiny_puts_fd(1, " "); tiny_puthex_fd(1, c[14]);
+        tiny_puts_fd(1, "\n");
+        devmem_close_region(&r_ctrl);
+    }
+    if (devmem_open_region(fd, CXD4132_LUT3D_STAT_PA, 0x48u, 0, &r_lstat) == 0) {
+        const volatile uint32_t *ls = (const volatile uint32_t *)r_lstat.ptr;
+        tiny_puts_fd(1, "  LUT3DStat (0xF4015D00,+0x28,WEN+0x40):");
+        tiny_puts_fd(1, " "); tiny_puthex_fd(1, ls[0]);
+        tiny_puts_fd(1, " "); tiny_puthex_fd(1, ls[10]);
+        tiny_puts_fd(1, " "); tiny_puthex_fd(1, ls[16]);
+        tiny_puts_fd(1, "\n");
+        devmem_close_region(&r_lstat);
     }
 
     sys_close(fd);
@@ -104,29 +160,48 @@ int main_c(int argc, char **argv) {
             return 1;
         }
         if (argc >= 4) pa = parse_hex(argv[3]);
-        struct blook_v1 blk;
+        struct blook_v2 blk;
         int rc = load_blook_file(argv[2], &blk);
         if (rc != 0) {
-            tiny_puts_fd(2, "ERROR: invalid .blook file\n");
+            tiny_puts_fd(2, "ERROR: invalid .blook v2 file\n");
             return 2;
         }
+        blk.name[31] = '\0';
+
+        struct isp_snapshot snap;
+        snap.magic = 0; snap.valid = 0;
+        int had_snap = (load_snapshot_file(STOCK_SNAP_PATH, &snap) == 0);
+
         tiny_puts_fd(1, "[rx100_isp_test] Applying look: ");
         tiny_puts_fd(1, blk.name);
         tiny_puts_fd(1, "\n");
-        rc = isp_apply_blook(pa, &blk);
+
+        int rb_ok = 0;
+        rc = isp_apply_blook(pa, &blk, &snap, &rb_ok);
         if (rc != 0) {
-            tiny_puts_fd(2, "ERROR: isp_apply_blook refused (check probe output)\n");
+            tiny_puts_fd(2, "ERROR: isp_apply_blook refused (run probe first)\n");
             return 3;
         }
-        tiny_puts_fd(1, "OK (RAM-only; run restore or power-off to revert)\n");
-        return 0;
+        if (!had_snap && snap.magic == SNAP_MAGIC && snap.valid) {
+            (void)save_snapshot_file(STOCK_SNAP_PATH, &snap);
+        }
+        tiny_puts_fd(1, rb_ok ? "OK (readback verified; RAM-only)\n"
+                              : "WARN: applied, but MMIO readback differed (writer may still be active)\n");
+        return rb_ok ? 0 : 4;
     }
     if (str_eq(argv[1], "restore")) {
         if (argc >= 3) pa = parse_hex(argv[2]);
-        int rc = isp_restore_stock(pa);
-        tiny_puts_fd(1, (rc == 0) ? "Restored stock av-cam writer prologues.\n"
-                                  : "ERROR: failed to open /dev/mem\n");
-        return (rc == 0) ? 0 : 3;
+        struct isp_snapshot snap;
+        snap.magic = 0; snap.valid = 0;
+        const struct isp_snapshot *sp = (load_snapshot_file(STOCK_SNAP_PATH, &snap) == 0) ? &snap : 0;
+        int rc = isp_restore_stock(pa, sp);
+        if (rc == 0) {
+            tiny_puts_fd(1, sp ? "Restored stock writers + stock ISP SRAM snapshot.\n"
+                               : "Restored stock writers (no snapshot file found; switch Creative Style to refresh SRAM).\n");
+            return 0;
+        }
+        tiny_puts_fd(2, "ERROR: isp_restore_stock failed\n");
+        return 3;
     }
     tiny_puts_fd(2, "ERROR: unknown subcommand\n");
     return 1;

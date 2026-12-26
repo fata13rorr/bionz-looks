@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Compile a .cube 3D LUT (or built-in recipe JSON) into a RX100 II `.blook` file.
+"""Compile a .cube 3D LUT (or built-in recipe JSON) into a RX100 II `.blook` v2 file.
 
 Pure Python (no numpy dependency required) so it runs anywhere with Python 3.8+.
-Outputs a verified 2,108-byte `BLOK` v1 binary ready for CXD4132 CamCore CC SRAM:
-  - 96 x u32 hardware 1D gamma curve (0xF4015300)
+Outputs a verified 2,144-byte `BLOK` v2 binary ready for CXD4132 CamCore CC SRAM:
+  - 9 x u32 gamma segment log2 knot counts (0xF4015494, stock (2,2,3,4,4,4,4,3,3))
+  - 96 x u32 piecewise hardware 1D gamma curve (0xF4015300, 11-bit input -> 10-bit out)
   - 3x3 Q10 main/still color matrix (0xF401550C)
   - 3x3 Q10 signed 13-bit live-view color matrix (0xF401C308)
   - 405 x u32 pre-scattered 8-bank hardware 3D LUT (0xF4017000..0xF4017800)
+      word packing: dY [22:16], dCb [14:8], dCr [6:0] (7-bit signed [-64, +63])
 """
 
 from __future__ import annotations
@@ -16,16 +18,34 @@ import json
 import math
 import pathlib
 import struct
+import sys
 import zlib
 from typing import List, Sequence, Tuple
 
 BLOOK_MAGIC = b"BLOK"
-BLOOK_VERSION = 1
+BLOOK_VERSION = 2
 
 BLOOK_HAS_GAMMA = 1 << 0
 BLOOK_HAS_MATRIX = 1 << 1
 BLOOK_HAS_LUT3D = 1 << 2
 BLOOK_HAS_LV_MATRIX = 1 << 3
+BLOOK_MATRIX_COMPOSE = 1 << 4
+BLOOK_VALID_FLAGS = (
+    BLOOK_HAS_GAMMA | BLOOK_HAS_MATRIX | BLOOK_HAS_LUT3D
+    | BLOOK_HAS_LV_MATRIX | BLOOK_MATRIX_COMPOSE
+)
+
+# Stock RX100 II Creative Style menu enum slots (1 = Standard / stock; 0 is invalid)
+VALID_CUSTOM_STYLE_SLOTS = frozenset({2, 7, 8, 9, 12})
+
+# Hardware 9-segment piecewise gamma layout (11-bit input 0..2047 -> 10-bit output 0..1023)
+STOCK_GAMMA_SEG_COUNTS = (2, 2, 3, 4, 4, 4, 4, 3, 3)  # sum(1 << n) == 96
+GAMMA_SEG_STARTS = (0, 8, 16, 32, 64, 128, 256, 512, 1024)
+GAMMA_SEG_WIDTHS = (8, 8, 16, 32, 64, 128, 256, 512, 1024)
+
+# Hardware 3D LUT delta scaling (1 dY step = 1/256; 1 chroma step = 0.75/256)
+LUT_DY_SCALE = 256.0
+LUT_CHROMA_SCALE = 256.0 * (4.0 / 3.0)  # ~341.333
 
 DEFAULT_SCATTER_PATH = pathlib.Path(__file__).resolve().parent / "data" / "rx100m2_scatter.json"
 
@@ -35,6 +55,19 @@ KR, KG, KB = 0.2126, 0.7152, 0.0722
 
 def clamp(v: float, lo: float, hi: float) -> float:
     return lo if v < lo else (hi if v > hi else v)
+
+
+def gamma_knot_inputs(seg_counts: Sequence[int] = STOCK_GAMMA_SEG_COUNTS) -> List[float]:
+    """Return the 96 normalized linear input knot positions in [0, 1) for CXD4132 gamma SRAM."""
+    knots: List[float] = []
+    for st, width, n in zip(GAMMA_SEG_STARTS, GAMMA_SEG_WIDTHS, seg_counts):
+        k = 1 << n
+        step = width / float(k)
+        for r in range(k):
+            knots.append((st + r * step) / 2048.0)
+    if len(knots) != 96:
+        raise ValueError(f"Gamma segment counts must sum to 96 knots, got {len(knots)}")
+    return knots
 
 
 def rgb_to_ycbcr(r: float, g: float, b: float) -> Tuple[float, float, float]:
@@ -85,7 +118,7 @@ class CubeLUT:
         entries: List[Tuple[float, float, float]] = []
 
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for raw in f:
+            for lineno, raw in enumerate(f, start=1):
                 line = raw.strip()
                 if not line or line.startswith("#"):
                     continue
@@ -96,25 +129,39 @@ class CubeLUT:
                         title = parts[1].strip().strip('"')
                     continue
                 if upper.startswith("LUT_3D_SIZE"):
-                    size = int(line.split()[1])
+                    parts = line.split()
+                    if len(parts) < 2:
+                        raise ValueError(f"{path}:{lineno}: missing value for LUT_3D_SIZE")
+                    size = int(parts[1])
                     continue
                 if upper.startswith("DOMAIN_MIN"):
-                    dmin = [float(x) for x in line.split()[1:4]]
+                    parts = line.split()
+                    if len(parts) != 4:
+                        raise ValueError(f"{path}:{lineno}: DOMAIN_MIN requires 3 floats")
+                    dmin = [float(x) for x in parts[1:4]]
                     continue
                 if upper.startswith("DOMAIN_MAX"):
-                    dmax = [float(x) for x in line.split()[1:4]]
+                    parts = line.split()
+                    if len(parts) != 4:
+                        raise ValueError(f"{path}:{lineno}: DOMAIN_MAX requires 3 floats")
+                    dmax = [float(x) for x in parts[1:4]]
                     continue
                 if upper.startswith(("LUT_1D_SIZE", "LUT_1D_INPUT_RANGE", "LUT_3D_INPUT_RANGE")):
-                    raise ValueError(f"Unsupported 1D/custom range directive in .cube: {line}")
+                    raise ValueError(f"{path}:{lineno}: unsupported directive: {line}")
                 parts = line.split()
-                if len(parts) >= 3:
-                    entries.append((float(parts[0]), float(parts[1]), float(parts[2])))
+                if len(parts) == 3:
+                    try:
+                        entries.append((float(parts[0]), float(parts[1]), float(parts[2])))
+                        continue
+                    except ValueError as exc:
+                        raise ValueError(f"{path}:{lineno}: invalid LUT entry: {line!r}") from exc
+                raise ValueError(f"{path}:{lineno}: unrecognized .cube keyword/line: {line!r}")
 
         if size < 2:
-            raise ValueError(f"Invalid or missing LUT_3D_SIZE in {path}")
+            raise ValueError(f"{path}: invalid or missing LUT_3D_SIZE")
         expected = size * size * size
         if len(entries) != expected:
-            raise ValueError(f"Expected {expected} LUT entries for size {size}, got {len(entries)}")
+            raise ValueError(f"{path}: expected {expected} LUT entries for size {size}, got {len(entries)}")
         return cls(size, entries, tuple(dmin), tuple(dmax), title)
 
     def _at(self, ri: int, gi: int, bi: int) -> Tuple[float, float, float]:
@@ -162,98 +209,146 @@ def load_scatter_map(path: pathlib.Path = DEFAULT_SCATTER_PATH) -> List[int]:
     return scatter
 
 
-def pack_lut3d_word(dy: int, dcr: int, dcb: int) -> int:
-    """Pack 3x 7-bit signed deltas [-64, +63] into a CXD4132 3D LUT SRAM word."""
-    dy_c = max(-64, min(63, int(round(dy))))
-    dcr_c = max(-64, min(63, int(round(dcr))))
-    dcb_c = max(-64, min(63, int(round(dcb))))
-    return ((dy_c & 0x7F) << 16) | ((dcr_c & 0x7F) << 8) | (dcb_c & 0x7F)
+def pack_lut3d_word(dy: float, dcb: float, dcr: float) -> Tuple[int, bool]:
+    """Pack 3x 7-bit signed deltas [-64, +63] into CXD4132 word: dY[22:16], dCb[14:8], dCr[6:0].
+
+    Returns (word, clipped).
+    """
+    dy_i = int(round(dy))
+    dcb_i = int(round(dcb))
+    dcr_i = int(round(dcr))
+    clipped = (
+        dy_i < -64 or dy_i > 63 or
+        dcb_i < -64 or dcb_i > 63 or
+        dcr_i < -64 or dcr_i > 63
+    )
+    dy_c = max(-64, min(63, dy_i))
+    dcb_c = max(-64, min(63, dcb_i))
+    dcr_c = max(-64, min(63, dcr_i))
+    word = ((dy_c & 0x7F) << 16) | ((dcb_c & 0x7F) << 8) | (dcr_c & 0x7F)
+    return word, clipped
 
 
 def unpack_lut3d_word(word: int) -> Tuple[int, int, int]:
-    """Decode a CXD4132 3D LUT SRAM word back into signed (dY, dCr, dCb)."""
+    """Decode CXD4132 3D LUT SRAM word into signed (dY, dCb, dCr)."""
     def s7(v: int) -> int:
         v &= 0x7F
         return v - 128 if v >= 64 else v
     return s7(word >> 16), s7(word >> 8), s7(word)
 
 
-def solve_3x3_least_squares(xs: Sequence[Tuple[float, float, float]],
-                            ys: Sequence[Tuple[float, float, float]]) -> List[int]:
-    """Fit a 3x3 linear matrix M (in Q10, 1024 = 1.0) minimizing ||M x - y||^2."""
-    # Normal equations: (X^T X) M^T = X^T Y
-    a = [[0.0] * 3 for _ in range(3)]
-    b = [[0.0] * 3 for _ in range(3)]
-    for x, y in zip(xs, ys):
-        for i in range(3):
-            for j in range(3):
-                a[i][j] += x[i] * x[j]
-                b[i][j] += x[i] * y[j]
-    # Small ridge regularization for numerical stability
-    for i in range(3):
-        a[i][i] += 1e-4
+def invert_monotone_1d(xs: Sequence[float], ys: Sequence[float], y_val: float) -> float:
+    """Invert a monotone-ish 1D lookup table ys[i] = f(xs[i]) via linear interpolation."""
+    if y_val <= ys[0]:
+        return xs[0]
+    if y_val >= ys[-1]:
+        return xs[-1]
+    for i in range(len(ys) - 1):
+        y0, y1 = ys[i], ys[i + 1]
+        if y0 <= y_val <= y1 or y1 <= y_val <= y0:
+            dy = y1 - y0
+            t = 0.0 if abs(dy) < 1e-9 else (y_val - y0) / dy
+            return xs[i] + t * (xs[i + 1] - xs[i])
+    return clamp(y_val, 0.0, 1.0)
 
-    # Gauss-Jordan elimination on 3x3 augmented with 3 RHS columns
-    aug = [a[i] + b[i] for i in range(3)]
-    for col in range(3):
-        piv = max(range(col, 3), key=lambda r: abs(aug[r][col]))
-        aug[col], aug[piv] = aug[piv], aug[col]
-        div = aug[col][col]
-        for j in range(col, 6):
-            aug[col][j] /= div
-        for r in range(3):
-            if r != col:
-                f = aug[r][col]
-                for j in range(col, 6):
-                    aug[r][j] -= f * aug[col][j]
 
-    # Row-major 3x3 matrix in Q10 (clamp to signed 12-bit/13-bit safe range)
+def eval_piecewise_gamma(lin_x: float, knots: Sequence[float], gamma_out: Sequence[float]) -> float:
+    """Evaluate the 96-knot hardware gamma curve on a linear input in [0, 1]."""
+    x = clamp(lin_x, 0.0, 1.0)
+    if x <= knots[0]:
+        return gamma_out[0]
+    if x >= knots[-1]:
+        return gamma_out[-1]
+    for i in range(len(knots) - 1):
+        if knots[i] <= x <= knots[i + 1]:
+            dx = knots[i + 1] - knots[i]
+            t = 0.0 if dx <= 0.0 else (x - knots[i]) / dx
+            return gamma_out[i] + t * (gamma_out[i + 1] - gamma_out[i])
+    return gamma_out[-1]
+
+
+def solve_3x3_neutral_constrained(xs: Sequence[Tuple[float, float, float]],
+                                  ys: Sequence[Tuple[float, float, float]]) -> List[int]:
+    """Fit a 3x3 linear matrix M (Q10) with every row constrained to sum to 1024 (neutral-preserving)."""
+    # For each output channel c, solve M[c,0]*r + M[c,1]*g + (1 - M[c,0] - M[c,1])*b = y_c
+    # i.e. M[c,0]*(r - b) + M[c,1]*(g - b) = y_c - b  (exact 2x2 least squares per row!)
+    a00 = a01 = a11 = 1e-4
+    for r, g, b in xs:
+        u, v = r - b, g - b
+        a00 += u * u
+        a01 += u * v
+        a11 += v * v
+    det = a00 * a11 - a01 * a01
+
     mat_q10: List[int] = []
-    for out_ch in range(3):
-        for in_ch in range(3):
-            val = int(round(aug[in_ch][3 + out_ch] * 1024.0))
-            mat_q10.append(max(-2048, min(2047, val)))
+    for ch in range(3):
+        b0 = b1 = 0.0
+        for (r, g, b), y in zip(xs, ys):
+            u, v = r - b, g - b
+            rhs = y[ch] - b
+            b0 += u * rhs
+            b1 += v * rhs
+        m0 = (a11 * b0 - a01 * b1) / det
+        m1 = (-a01 * b0 + a00 * b1) / det
+        q0 = max(-4096, min(4095, int(round(m0 * 1024.0))))
+        q1 = max(-4096, min(4095, int(round(m1 * 1024.0))))
+        q2 = 1024 - q0 - q1
+        if q2 < -4096 or q2 > 4095:
+            q2 = max(-4096, min(4095, q2))
+        mat_q10.extend([q0, q1, q2])
     return mat_q10
 
 
 def compile_cube(cube: CubeLUT, scatter: Sequence[int], name: str | None = None,
-                 lut_scale: float = 128.0) -> dict:
-    """Decompose a .cube LUT into (gamma[96], matrix_q10[9], lut3d_scattered[405]).
+                 compose_matrix: bool = True) -> dict:
+    """Decompose a .cube LUT into non-overlapping (gamma[96], matrix_q10[9], lut3d_scattered[405]).
 
-    Pipeline order in CamCore CC:
-      1. Linear RGB -> 3x3 Color Matrix (0xF401550C)
-      2. 1D Tone Curve / Gamma SRAM (0xF4015300, 96 knots in 0..1023)
-      3. YCbCr 5x9x9 Hardware 3D LUT residual deltas (0xF4017000..0xF4017800)
+    Pipeline order in CXD4132 CamCore CC:
+      1. Linear RGB -> 3x3 Color Matrix (neutral-constrained so rows sum to 1024)
+      2. Piecewise 9-segment 96-knot 1D Gamma SRAM (absorbs neutral tone curve ONCE)
+      3. YCbCr 5x9x9 Hardware 3D LUT residual deltas vs actual matrix->gamma output
     """
-    # 1. Fit neutral 1D tone curve along the gray diagonal
-    gamma_96: List[int] = []
-    neutral_out = []
-    for i in range(96):
-        x = i / 95.0
-        # Camera gamma SRAM maps linear-ish sensor code -> display tone; apply sRGB base + LUT diagonal
-        in_v = srgb_encode(x)
-        ro, go, bo = cube.sample(in_v, in_v, in_v)
-        lum = KR * ro + KG * go + KB * bo
-        neutral_out.append(lum)
-        gamma_96.append(int(round(clamp(lum, 0.0, 1.0) * 1023.0)))
+    knots = gamma_knot_inputs(STOCK_GAMMA_SEG_COUNTS)
 
-    # 2. Fit global 3x3 color matrix in linearized RGB over a 5x5x5 probe grid
+    # 1. Sample neutral 1D tone curve f_neutral(srgb_in) -> lum_out along 65 points
+    diag_in = [i / 64.0 for i in range(65)]
+    diag_out: List[float] = []
+    for v in diag_in:
+        ro, go, bo = cube.sample(v, v, v)
+        diag_out.append(clamp(KR * ro + KG * go + KB * bo, 0.0, 1.0))
+
+    # Build 96-knot hardware gamma SRAM at exact log2-spaced linear input knots
+    gamma_out_norm: List[float] = []
+    gamma_96: List[int] = []
+    for lin_x in knots:
+        srgb_v = srgb_encode(lin_x)
+        ro, go, bo = cube.sample(srgb_v, srgb_v, srgb_v)
+        lum = clamp(KR * ro + KG * go + KB * bo, 0.0, 1.0)
+        gamma_out_norm.append(lum)
+        gamma_96.append(int(round(lum * 1023.0)))
+
+    # 2. Remove neutral tone curve BEFORE fitting 3x3 color matrix (prevents tone doubling, H11)
     xs, ys = [], []
     for ri in range(5):
         for gi in range(5):
             for bi in range(5):
                 r, g, b = ri / 4.0, gi / 4.0, bi / 4.0
                 ro, go, bo = cube.sample(r, g, b)
+                # Undo neutral curve per channel back to pre-tone sRGB, then linearize
+                r_det = srgb_decode(invert_monotone_1d(diag_in, diag_out, ro))
+                g_det = srgb_decode(invert_monotone_1d(diag_in, diag_out, go))
+                b_det = srgb_decode(invert_monotone_1d(diag_in, diag_out, bo))
                 xs.append((srgb_decode(r), srgb_decode(g), srgb_decode(b)))
-                ys.append((srgb_decode(ro), srgb_decode(go), srgb_decode(bo)))
-    mat_q10 = solve_3x3_least_squares(xs, ys)
+                ys.append((r_det, g_det, b_det))
+    mat_q10 = solve_3x3_neutral_constrained(xs, ys)
 
-    # 3. Compute residual 5(Y) x 9(Cb) x 9(Cr) 3D LUT deltas and scatter into 8 SRAM banks
+    # 3. Compute 5(Y) x 9(Cb) x 9(Cr) 3D LUT residual deltas against REAL matrix-then-gamma output
     lut3d = [0] * 405
+    clipped_count = 0
     for yi in range(5):
         y_in = yi / 4.0
         for cbi in range(9):
-            cb_in = (cbi - 4) / 8.0  # -0.5 .. +0.5
+            cb_in = (cbi - 4) / 8.0
             for cri in range(9):
                 cr_in = (cri - 4) / 8.0
                 r_in, g_in, b_in = ycbcr_to_rgb(y_in, cb_in, cr_in)
@@ -262,23 +357,37 @@ def compile_cube(cube: CubeLUT, scatter: Sequence[int], name: str | None = None,
                 rt, gt, bt = cube.sample(r_in, g_in, b_in)
                 yt, cbt, crt = rgb_to_ycbcr(rt, gt, bt)
 
-                # Base prediction from fitted 3x3 matrix + neutral curve
+                # Actual hardware stage 1 (3x3 matrix) -> stage 2 (96-knot piecewise gamma)
                 rl, gl, bl = srgb_decode(r_in), srgb_decode(g_in), srgb_decode(b_in)
                 rm = clamp((mat_q10[0] * rl + mat_q10[1] * gl + mat_q10[2] * bl) / 1024.0, 0.0, 1.0)
                 gm = clamp((mat_q10[3] * rl + mat_q10[4] * gl + mat_q10[5] * bl) / 1024.0, 0.0, 1.0)
                 bm = clamp((mat_q10[6] * rl + mat_q10[7] * gl + mat_q10[8] * bl) / 1024.0, 0.0, 1.0)
-                yb, cbb, crb = rgb_to_ycbcr(srgb_encode(rm), srgb_encode(gm), srgb_encode(bm))
+                rg = eval_piecewise_gamma(rm, knots, gamma_out_norm)
+                gg = eval_piecewise_gamma(gm, knots, gamma_out_norm)
+                bg = eval_piecewise_gamma(bm, knots, gamma_out_norm)
+                yb, cbb, crb = rgb_to_ycbcr(rg, gg, bg)
 
-                dy = (yt - yb) * lut_scale
-                dcr = (crt - crb) * lut_scale
-                dcb = (cbt - cbb) * lut_scale
+                dy = (yt - yb) * LUT_DY_SCALE
+                dcb = (cbt - cbb) * LUT_CHROMA_SCALE
+                dcr = (crt - crb) * LUT_CHROMA_SCALE
 
+                word, clipped = pack_lut3d_word(dy, dcb, dcr)
+                if clipped:
+                    clipped_count += 1
                 slot = scatter[yi * 81 + cbi * 9 + cri]
-                lut3d[slot] = pack_lut3d_word(dy, dcr, dcb)
+                lut3d[slot] = word
+
+    if clipped_count > 0:
+        print(f"WARN: {clipped_count}/405 3D LUT entries clipped to [-64, +63]", file=sys.stderr)
+
+    flags = BLOOK_HAS_GAMMA | BLOOK_HAS_MATRIX | BLOOK_HAS_LUT3D | BLOOK_HAS_LV_MATRIX
+    if compose_matrix:
+        flags |= BLOOK_MATRIX_COMPOSE
 
     return {
         "name": (name or cube.title or "Custom Look")[:31],
-        "flags": BLOOK_HAS_GAMMA | BLOOK_HAS_MATRIX | BLOOK_HAS_LUT3D | BLOOK_HAS_LV_MATRIX,
+        "flags": flags,
+        "gamma_seg_counts": list(STOCK_GAMMA_SEG_COUNTS),
         "gamma": gamma_96,
         "matrix_main": mat_q10,
         "matrix_lv": mat_q10,
@@ -287,47 +396,65 @@ def compile_cube(cube: CubeLUT, scatter: Sequence[int], name: str | None = None,
 
 
 def make_parametric_recipe(spec: dict, scatter: Sequence[int]) -> dict:
-    """Build a `.blook` directly from parametric tone curve + 3x3 matrix + optional hue/sat shifts."""
+    """Build a `.blook` v2 from parametric piecewise gamma + 3x3 matrix + 3D LUT tune."""
     name = spec["name"][:31]
     flags = 0
+    knots = gamma_knot_inputs(STOCK_GAMMA_SEG_COUNTS)
 
-    # Gamma curve (96 knots, 0..1023)
-    gamma_96 = [int(round(srgb_encode(i / 95.0) * 1023.0)) for i in range(96)]
+    # Piecewise 9-segment gamma curve (11-bit log2 knots -> 10-bit output)
+    gamma_96 = [int(round(srgb_encode(lin_x) * 1023.0)) for lin_x in knots]
     if "gamma" in spec:
         g = spec["gamma"]
         mode = g.get("mode", "scurve")
         if mode == "invert":
-            gamma_96 = [1023 - int(round(srgb_encode(i / 95.0) * 1023.0)) for i in range(96)]
+            gamma_96 = [1023 - int(round(srgb_encode(lin_x) * 1023.0)) for lin_x in knots]
         else:
             contrast = float(g.get("contrast", 1.0))
             lift = float(g.get("lift", 0.0))
             rolloff = float(g.get("highlight_rolloff", 0.0))
             gamma_pow = float(g.get("power", 1.0))
             gamma_96 = []
-            for i in range(96):
-                x = srgb_encode(i / 95.0)
+            for lin_x in knots:
+                x = srgb_encode(lin_x)
                 x = clamp(x, 0.0, 1.0) ** gamma_pow
-                # Smooth S-curve around 0.5
                 if abs(contrast - 1.0) > 1e-4:
                     if x < 0.5:
                         x = 0.5 * ((2.0 * x) ** contrast)
                     else:
                         x = 1.0 - 0.5 * ((2.0 * (1.0 - x)) ** contrast)
-                # Shadow lift + highlight shoulder roll-off
                 x = lift + x * (1.0 - lift - rolloff * (x ** 2))
                 gamma_96.append(int(round(clamp(x, 0.0, 1.0) * 1023.0)))
         flags |= BLOOK_HAS_GAMMA
 
-    # 3x3 Color Matrix (Q10)
-    mat_q10 = [1024, 0, 0, 0, 1024, 0, 0, 0, 1024]
+    # 3x3 Color Matrix (Q10, optional independent main/lv flags for isolated hardware tests)
+    mat_main = [1024, 0, 0, 0, 1024, 0, 0, 0, 1024]
+    mat_lv = [1024, 0, 0, 0, 1024, 0, 0, 0, 1024]
     if "matrix_q10" in spec:
-        mat_q10 = [int(v) for v in spec["matrix_q10"]]
-        if len(mat_q10) != 9:
+        m = [int(v) for v in spec["matrix_q10"]]
+        if len(m) != 9:
             raise ValueError("matrix_q10 must have 9 ints")
+        mat_main = m
+        mat_lv = m
         flags |= BLOOK_HAS_MATRIX | BLOOK_HAS_LV_MATRIX
+    if "matrix_main_only_q10" in spec:
+        m = [int(v) for v in spec["matrix_main_only_q10"]]
+        if len(m) != 9:
+            raise ValueError("matrix_main_only_q10 must have 9 ints")
+        mat_main = m
+        flags |= BLOOK_HAS_MATRIX
+    if "matrix_lv_only_q10" in spec:
+        m = [int(v) for v in spec["matrix_lv_only_q10"]]
+        if len(m) != 9:
+            raise ValueError("matrix_lv_only_q10 must have 9 ints")
+        mat_lv = m
+        flags |= BLOOK_HAS_LV_MATRIX
 
-    # Optional 3D LUT chroma tint / saturation shaping
+    if spec.get("compose_matrix", True) and (flags & (BLOOK_HAS_MATRIX | BLOOK_HAS_LV_MATRIX)):
+        flags |= BLOOK_MATRIX_COMPOSE
+
+    # Optional 3D LUT chroma/luma tuning using true hardware node scale: (i - 4) * 32 * (4/3)
     lut3d = [0] * 405
+    clipped_count = 0
     if "lut3d_tune" in spec:
         t = spec["lut3d_tune"]
         cr_gain = float(t.get("cr_gain", 1.0))
@@ -336,53 +463,83 @@ def make_parametric_recipe(spec: dict, scatter: Sequence[int]) -> dict:
         shadow_cr = float(t.get("shadow_cr", 0.0))
         hi_cb = float(t.get("highlight_cb", 0.0))
         hi_cr = float(t.get("highlight_cr", 0.0))
+        dy_bias = float(t.get("dy_bias", 0.0))
+        node_step = 32.0 * (4.0 / 3.0)  # H6: true CXD4132 chroma node step
         for yi in range(5):
             yf = yi / 4.0
             for cbi in range(9):
-                cb_in = (cbi - 4) * 8.0
+                cb_in = (cbi - 4) * node_step
                 for cri in range(9):
-                    cr_in = (cri - 4) * 8.0
+                    cr_in = (cri - 4) * node_step
                     dcb = cb_in * (cb_gain - 1.0) + (1.0 - yf) * shadow_cb + yf * hi_cb
                     dcr = cr_in * (cr_gain - 1.0) + (1.0 - yf) * shadow_cr + yf * hi_cr
+                    word, clipped = pack_lut3d_word(dy_bias, dcb, dcr)
+                    if clipped:
+                        clipped_count += 1
                     slot = scatter[yi * 81 + cbi * 9 + cri]
-                    lut3d[slot] = pack_lut3d_word(0, int(round(dcr)), int(round(dcb)))
+                    lut3d[slot] = word
         flags |= BLOOK_HAS_LUT3D
+
+    if clipped_count > 0:
+        print(f"WARN [{name}]: {clipped_count}/405 3D LUT entries clipped to [-64, +63]", file=sys.stderr)
 
     return {
         "name": name,
         "flags": flags,
+        "gamma_seg_counts": list(STOCK_GAMMA_SEG_COUNTS),
         "gamma": gamma_96,
-        "matrix_main": mat_q10,
-        "matrix_lv": mat_q10,
+        "matrix_main": mat_main,
+        "matrix_lv": mat_lv,
         "lut3d": lut3d,
     }
 
 
+def validate_look_dict(look: dict) -> None:
+    """Mirror C blook_validate() range checks in Python (M3)."""
+    flags = int(look["flags"])
+    if (flags & ~BLOOK_VALID_FLAGS) != 0:
+        raise ValueError(f"Unknown blook flags: 0x{flags:x}")
+    segs = look["gamma_seg_counts"]
+    if len(segs) != 9 or sum(1 << int(n) for n in segs) != 96:
+        raise ValueError(f"Invalid gamma_seg_counts: {segs}")
+    if len(look["gamma"]) != 96 or any(not (0 <= int(x) <= 1023) for x in look["gamma"]):
+        raise ValueError("gamma entries must be 96 ints in [0, 1023]")
+    for key in ("matrix_main", "matrix_lv"):
+        m = look[key]
+        if len(m) != 9 or any(not (-4096 <= int(x) <= 4095) for x in m):
+            raise ValueError(f"{key} entries must be 9 ints in [-4096, 4095]")
+    if len(look["lut3d"]) != 405 or any((int(w) & ~0x007F7F7F) != 0 for w in look["lut3d"]):
+        raise ValueError("lut3d must be 405 words masked to 0x007F7F7F")
+
+
 def serialize_blook(look: dict) -> bytes:
-    """Serialize look dict to 2,108-byte binary `BLOK` v1 format with trailing CRC32."""
+    """Serialize look dict to 2,144-byte binary `BLOK` v2 format with trailing CRC32."""
+    validate_look_dict(look)
     name_bytes = look["name"].encode("ascii", errors="replace")[:31]
     name_padded = name_bytes + b"\x00" * (32 - len(name_bytes))
 
     body = bytearray()
     body += struct.pack("<4sII32s", BLOOK_MAGIC, BLOOK_VERSION, look["flags"], name_padded)
-    body += struct.pack("<96I", *[int(x) & 0x3FF for x in look["gamma"]])
+    body += struct.pack("<9I", *[int(x) for x in look["gamma_seg_counts"]])
+    body += struct.pack("<96I", *[int(x) for x in look["gamma"]])
     body += struct.pack("<9i", *[int(x) for x in look["matrix_main"]])
     body += struct.pack("<9hH", *[int(x) for x in look["matrix_lv"]], 0)
-    body += struct.pack("<405I", *[int(x) & 0x007F7F7F for x in look["lut3d"]])
+    body += struct.pack("<405I", *[int(x) for x in look["lut3d"]])
     crc = zlib.crc32(body) & 0xFFFFFFFF
     body += struct.pack("<I", crc)
-    assert len(body) == 2108, f"Unexpected blook size: {len(body)}"
+    assert len(body) == 2144, f"Unexpected blook v2 size: {len(body)}"
     return bytes(body)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Compile .cube LUT or recipes.json into RX100 II .blook files")
+    ap = argparse.ArgumentParser(description="Compile .cube LUT or recipes.json into RX100 II .blook v2 files")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_cube = sub.add_parser("cube", help="Compile a single .cube file to .blook")
     p_cube.add_argument("input", type=pathlib.Path, help="Input .cube 3D LUT")
     p_cube.add_argument("-o", "--output", type=pathlib.Path, required=True, help="Output .blook file")
     p_cube.add_argument("--name", type=str, default=None, help="Override on-camera display name (<=31 ASCII chars)")
+    p_cube.add_argument("--raw-matrix", action="store_true", help="Overwrite ISP matrix directly instead of composing with stock")
     p_cube.add_argument("--scatter", type=pathlib.Path, default=DEFAULT_SCATTER_PATH)
 
     p_rec = sub.add_parser("recipes", help="Compile all presets from a recipes.json file into an output folder")
@@ -395,7 +552,7 @@ def main() -> None:
 
     if args.cmd == "cube":
         cube = CubeLUT.from_file(args.input)
-        look = compile_cube(cube, scatter, name=args.name)
+        look = compile_cube(cube, scatter, name=args.name, compose_matrix=not args.raw_matrix)
         blob = serialize_blook(look)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_bytes(blob)
@@ -403,12 +560,24 @@ def main() -> None:
     elif args.cmd == "recipes":
         specs = json.loads(args.input.read_text(encoding="utf-8"))
         args.outdir.mkdir(parents=True, exist_ok=True)
+        seen_slots = set()
         for spec in specs:
+            slot = spec.get("creative_style_slot")
+            if slot is not None:
+                if slot not in VALID_CUSTOM_STYLE_SLOTS:
+                    raise ValueError(f"Invalid RX100 II Creative Style slot {slot}; allowed: {sorted(VALID_CUSTOM_STYLE_SLOTS)}")
+                if slot in seen_slots:
+                    raise ValueError(f"Duplicate Creative Style slot {slot} in {args.input}")
+                seen_slots.add(slot)
+                out_name = f"slot_{slot:02d}.blook"
+            else:
+                out_name = spec["filename"]
             look = make_parametric_recipe(spec, scatter)
             blob = serialize_blook(look)
-            out_path = args.outdir / spec["filename"]
+            out_path = args.outdir / out_name
+            out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(blob)
-            print(f"Wrote {out_path} ({len(blob)} bytes, slot={spec.get('creative_style_slot')}, name={look['name']!r})")
+            print(f"Wrote {out_path} ({len(blob)} bytes, slot={slot}, name={look['name']!r})")
 
 
 if __name__ == "__main__":

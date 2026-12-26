@@ -1,33 +1,39 @@
 /*
  * bionz_looks.so — Zero-libc LD_PRELOAD runtime look loader for Sony DSC-RX100M2 (v1.10)
  *
- * Loaded automatically into `im.elf` via `/setting/env.txt`:
- *   LD_PRELOAD=/setting/bionz_looks.so
+ * IMPORTANT: EXPERIMENTAL — DO NOT STAGE PERSISTENTLY ON /setting UNTIL
+ * RAM-ONLY `rx100_isp_test` AND A PROVEN RECOVERY PATH ARE VERIFIED ON HARDWARE.
  *
- * Hooks:
- *   1. WrapperCreativeStyle::setCreativeStyle(...) in wrapperCreativeStyle.so
- *      - Creative Style 0 (Standard) -> restores stock ISP writers.
- *      - Creative Style slot N (1..15) -> loads `/mnt/LOOKS/slot_<NN>.blook`
- *        from the SD card and applies Gamma + 3x3 Matrix + 8-bank 3D LUT in RAM.
- *   2. Fails closed: if signature verification fails or no `.blook` file exists
- *      for the selected Creative Style slot, stock Sony behavior runs untouched.
+ * Linked with src/sonyld_2seg.ld so `/lib/libsonyld.so` accepts it:
+ *   - Exactly 2 PT_LOAD segments (RX + RW), SysV DT_HASH, lazy binding, DT_NEEDED libsonydl.so.
+ *
+ * Hooks WrapperCreativeStyle::setCreativeStyle(...) in wrapperCreativeStyle.so:
+ *   - Valid RX100 II Creative Style menu enum values: {1, 2, 7, 8, 9, 12}.
+ *   - Enum 1 (Standard) restores stock ISP writers + snapshot BEFORE calling Sony's handler.
+ *   - Enums {2, 7, 8, 9, 12} load `/mnt/LOOKS/slot_XX.blook` (v2) after Sony's handler succeeds.
  */
 
 #include <stdint.h>
 #include "isp_engine.h"
 
-#define RTLD_NEXT ((void *)-1)
+#define RTLD_LAZY   0x00001
+#define RTLD_NOLOAD 0x00004
+#define RTLD_NEXT   ((void *)-1)
 
-/* Resolved from Sony's already-loaded libsonydl.so inside im.elf */
+extern void *dlopen(const char *filename, int flags);
 extern void *dlsym(void *handle, const char *symbol);
+
+static const char SYM_SET_CREATIVE_STYLE[] =
+    "_ZN20WrapperCreativeStyle16setCreativeStyleEP15ViewBaseProductNS_22WRAPPER_CREATIVE_STYLEEiiii";
 
 typedef int (*fn_set_creative_style_t)(
     void *self, void *view_base, int style_enum,
-    int contrast, int saturation, int sharpness, int opt);
+    int style_box_idx, int contrast, int saturation, int sharpness);
 
-static fn_set_creative_style_t real_set_creative_style = 0;
+static fn_set_creative_style_t g_real_set_creative_style = 0;
 static uint32_t g_avcam_pa = RX100M2_AVCAM_DEFAULT_PA;
 static int g_active_custom = 0;
+static struct isp_snapshot g_stock_snap;
 
 static void log_line(const char *msg) {
     int fd = (int)sys_open("/mnt/LOOKS/bionz_looks.log",
@@ -38,8 +44,12 @@ static void log_line(const char *msg) {
     }
 }
 
+static int is_allowed_custom_slot(int style_enum) {
+    return (style_enum == 2 || style_enum == 7 || style_enum == 8 ||
+            style_enum == 9 || style_enum == 12);
+}
+
 static void build_slot_path(int style_enum, char out[64]) {
-    /* "/mnt/LOOKS/slot_XX.blook" */
     const char *prefix = "/mnt/LOOKS/slot_";
     const char *suffix = ".blook";
     int i = 0;
@@ -52,61 +62,84 @@ static void build_slot_path(int style_enum, char out[64]) {
     out[i] = '\0';
 }
 
-/*
- * Interposed C++ symbol:
- *   WrapperCreativeStyle::setCreativeStyle(ViewBaseProduct*, WRAPPER_CREATIVE_STYLE, int, int, int, int)
- */
 __attribute__((visibility("default")))
 int _ZN20WrapperCreativeStyle16setCreativeStyleEP15ViewBaseProductNS_22WRAPPER_CREATIVE_STYLEEiiii(
     void *self,
     void *view_base,
     int style_enum,
+    int style_box_idx,
     int contrast,
     int saturation,
-    int sharpness,
-    int opt)
+    int sharpness);
+
+static fn_set_creative_style_t resolve_real_handler(void) {
+    if (g_real_set_creative_style) return g_real_set_creative_style;
+
+    /* Prefer explicit handle to wrapperCreativeStyle.so (H9: avoids RTLD_NEXT miss under sonyld) */
+    void *h = dlopen("/usr/lib/wrapperCreativeStyle.so", RTLD_LAZY | RTLD_NOLOAD);
+    void *sym = h ? dlsym(h, SYM_SET_CREATIVE_STYLE) : 0;
+    if (!sym || sym == (void *)_ZN20WrapperCreativeStyle16setCreativeStyleEP15ViewBaseProductNS_22WRAPPER_CREATIVE_STYLEEiiii) {
+        sym = dlsym(RTLD_NEXT, SYM_SET_CREATIVE_STYLE);
+    }
+    if (!sym || sym == (void *)_ZN20WrapperCreativeStyle16setCreativeStyleEP15ViewBaseProductNS_22WRAPPER_CREATIVE_STYLEEiiii) {
+        return 0;
+    }
+    g_real_set_creative_style = (fn_set_creative_style_t)sym;
+    return g_real_set_creative_style;
+}
+
+__attribute__((visibility("default")))
+int _ZN20WrapperCreativeStyle16setCreativeStyleEP15ViewBaseProductNS_22WRAPPER_CREATIVE_STYLEEiiii(
+    void *self,
+    void *view_base,
+    int style_enum,
+    int style_box_idx,
+    int contrast,
+    int saturation,
+    int sharpness)
 {
-    if (!real_set_creative_style) {
-        real_set_creative_style = (fn_set_creative_style_t)dlsym(
-            RTLD_NEXT,
-            "_ZN20WrapperCreativeStyle16setCreativeStyleEP15ViewBaseProductNS_22WRAPPER_CREATIVE_STYLEEiiii");
+    fn_set_creative_style_t real_fn = resolve_real_handler();
+    if (!real_fn) {
+        log_line("[bionz_looks] ERROR: failed to resolve real setCreativeStyle\n");
+        return -1;
     }
 
-    /* Always let Sony's own Creative Style handler run first so UI/EXIF/Backup stay consistent */
-    int ret = 0;
-    if (real_set_creative_style) {
-        ret = real_set_creative_style(self, view_base, style_enum, contrast, saturation, sharpness, opt);
-    }
-
-    /* Slot 0 (Standard) always restores stock ISP writers cleanly */
-    if (style_enum == 0) {
-        if (g_active_custom) {
-            (void)isp_restore_stock(g_avcam_pa);
+    /* H2: Always un-patch writers BEFORE calling Sony's handler so stock ISP writes succeed */
+    if (g_active_custom) {
+        if (isp_restore_stock(g_avcam_pa, &g_stock_snap) == 0) {
             g_active_custom = 0;
-            log_line("[bionz_looks] slot 0 -> restored stock ISP\n");
+        } else {
+            log_line("[bionz_looks] WARN: pre-call isp_restore_stock failed\n");
         }
+    }
+
+    int ret = real_fn(self, view_base, style_enum, style_box_idx, contrast, saturation, sharpness);
+    /* H9: Never apply a look if Sony's handler rejected the Creative Style */
+    if (ret != 0) {
+        return ret;
+    }
+
+    /* H7: Enum 1 (Standard) is always stock */
+    if (style_enum == 1 || !is_allowed_custom_slot(style_enum)) {
         return ret;
     }
 
     char path[64];
     build_slot_path(style_enum, path);
 
-    struct blook_v1 blk;
+    struct blook_v2 blk;
     if (load_blook_file(path, &blk) == 0) {
-        int rc = isp_apply_blook(g_avcam_pa, &blk);
+        blk.name[31] = '\0';
+        int rb_ok = 0;
+        int rc = isp_apply_blook(g_avcam_pa, &blk, &g_stock_snap, &rb_ok);
         if (rc == 0) {
             g_active_custom = 1;
             log_line("[bionz_looks] applied ");
             log_line(blk.name);
-            log_line("\n");
+            log_line(rb_ok ? " (rb ok)\n" : " (rb mismatch)\n");
         } else {
-            log_line("[bionz_looks] REFUSED apply (sig/devmem mismatch)\n");
+            log_line("[bionz_looks] REFUSED apply (sig/devmem error)\n");
         }
-    } else if (g_active_custom) {
-        /* User switched to a Creative Style without a custom .blook -> restore stock */
-        (void)isp_restore_stock(g_avcam_pa);
-        g_active_custom = 0;
-        log_line("[bionz_looks] no .blook for slot -> restored stock ISP\n");
     }
 
     return ret;

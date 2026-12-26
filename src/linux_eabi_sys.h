@@ -21,6 +21,11 @@
 #define SYS_MAP_SHARED 1
 #define SYS_MAP_FAILED ((void *)-1)
 
+struct sys_timespec {
+    long tv_sec;
+    long tv_nsec;
+};
+
 #if defined(__arm__)
 
 static inline long sys_call1(long nr, long a0) {
@@ -90,8 +95,31 @@ static inline long sys_munmap(void *addr, uint32_t len) {
     return sys_call2(91, (long)addr, (long)len);
 }
 
+static inline long sys_nanosleep(const struct sys_timespec *req, struct sys_timespec *rem) {
+    return sys_call2(162, (long)req, (long)rem);
+}
+
+static inline long sys_sched_setaffinity(int pid, uint32_t cpusetsize, const uint32_t *mask) {
+    return sys_call3(241, pid, (long)cpusetsize, (long)mask);
+}
+
+static inline long sys_sched_getaffinity(int pid, uint32_t cpusetsize, uint32_t *mask) {
+    return sys_call3(242, pid, (long)cpusetsize, (long)mask);
+}
+
 static inline void sys_cacheflush(void *start, void *end) {
     (void)sys_call3(0x0f0002L, (long)start, (long)end, 0);
+}
+
+/* ARMv6 Data Synchronization Barrier & Data Memory Barrier (CP15) */
+static inline void armv6_dsb(void) {
+    uint32_t zero = 0;
+    __asm__ volatile("mcr p15, 0, %0, c7, c10, 4" :: "r"(zero) : "memory");
+}
+
+static inline void armv6_dmb(void) {
+    uint32_t zero = 0;
+    __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(zero) : "memory");
 }
 
 static inline void sys_exit_group(int code) {
@@ -112,9 +140,23 @@ static inline void *sys_mmap2(void *a, uint32_t l, int p, int f, int fd, uint32_
     return mmap(a, l, p, f, fd, (off_t)pg << 12);
 }
 static inline long sys_munmap(void *a, uint32_t l) { return munmap(a, l); }
+static inline long sys_nanosleep(const struct sys_timespec *req, struct sys_timespec *rem) {
+    (void)req; (void)rem; return 0;
+}
+static inline long sys_sched_setaffinity(int p, uint32_t s, const uint32_t *m) { (void)p;(void)s;(void)m; return 0; }
+static inline long sys_sched_getaffinity(int p, uint32_t s, uint32_t *m) { (void)p;(void)s; if (m) *m = 1; return 0; }
 static inline void sys_cacheflush(void *s, void *e) { (void)s; (void)e; }
+static inline void armv6_dsb(void) { __asm__ volatile("" ::: "memory"); }
+static inline void armv6_dmb(void) { __asm__ volatile("" ::: "memory"); }
 static inline void sys_exit_group(int code) { _exit(code); }
 #endif
+
+static inline void sys_sleep_ms(uint32_t ms) {
+    struct sys_timespec ts;
+    ts.tv_sec  = (long)(ms / 1000u);
+    ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    (void)sys_nanosleep(&ts, 0);
+}
 
 static inline uint32_t tiny_strlen(const char *s) {
     uint32_t n = 0;

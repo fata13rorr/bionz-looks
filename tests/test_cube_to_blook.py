@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Offline verification tests for cube_to_blook.py and RX100 II `.blook` binary format."""
+"""Offline verification tests for cube_to_blook.py and RX100 II `.blook` v2 format."""
 
+import json
 import pathlib
 import struct
 import sys
@@ -14,7 +15,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import cube_to_blook as ctb
 
 
-class TestCubeToBlook(unittest.TestCase):
+class TestCubeToBlookV2(unittest.TestCase):
     def setUp(self) -> None:
         self.scatter = ctb.load_scatter_map()
 
@@ -22,57 +23,88 @@ class TestCubeToBlook(unittest.TestCase):
         self.assertEqual(len(self.scatter), 405)
         self.assertEqual(sorted(self.scatter), list(range(405)))
 
-    def test_lut3d_word_roundtrip(self) -> None:
-        for dy, dcr, dcb in [(0, 0, 0), (-64, 63, -1), (63, -64, 32), (-17, 29, -41)]:
-            w = ctb.pack_lut3d_word(dy, dcr, dcb)
-            self.assertEqual(w & ~0x007F7F7F, 0)
-            self.assertEqual(ctb.unpack_lut3d_word(w), (dy, dcr, dcb))
+    def test_gamma_knots_match_hardware_segments(self) -> None:
+        knots = ctb.gamma_knot_inputs(ctb.STOCK_GAMMA_SEG_COUNTS)
+        self.assertEqual(len(knots), 96)
+        self.assertAlmostEqual(knots[0] * 2048, 0.0)
+        self.assertAlmostEqual(knots[16] * 2048, 32.0)
+        self.assertAlmostEqual(knots[48] * 2048, 128.0)
+        self.assertAlmostEqual(knots[64] * 2048, 256.0)
+        self.assertAlmostEqual(knots[80] * 2048, 512.0)
+        self.assertAlmostEqual(knots[95] * 2048, 1920.0)
 
-    def test_identity_cube_produces_identity_matrix_and_zero_lut(self) -> None:
+    def test_lut3d_asymmetric_bit_positions(self) -> None:
+        # H5: verify exact hardware packing: dY [22:16], dCb [14:8], dCr [6:0]
+        w, clipped = ctb.pack_lut3d_word(11, -23, 37)
+        self.assertFalse(clipped)
+        self.assertEqual((w >> 16) & 0x7F, 11)
+        self.assertEqual((w >> 8) & 0x7F, (-23) & 0x7F)
+        self.assertEqual(w & 0x7F, 37)
+        self.assertEqual(ctb.unpack_lut3d_word(w), (11, -23, 37))
+
+        # Clipping detection
+        _, clipped2 = ctb.pack_lut3d_word(80, 0, 0)
+        self.assertTrue(clipped2)
+
+    def test_neutral_power_cube_does_not_double_apply_tone(self) -> None:
+        # H11: A neutral x^1.5 cube must keep matrix rows summing to 1024 and near-zero mid-grey dY
         n = 5
-        lines = ["TITLE \"Identity\"", f"LUT_3D_SIZE {n}"]
+        lines = ['TITLE "NeutralGamma15"', f"LUT_3D_SIZE {n}"]
         for b in range(n):
             for g in range(n):
                 for r in range(n):
-                    lines.append(f"{r/(n-1):.6f} {g/(n-1):.6f} {b/(n-1):.6f}")
+                    lines.append(
+                        f"{(r/(n-1))**1.5:.6f} {(g/(n-1))**1.5:.6f} {(b/(n-1))**1.5:.6f}"
+                    )
         with tempfile.TemporaryDirectory() as td:
-            p = pathlib.Path(td) / "id.cube"
+            p = pathlib.Path(td) / "gam15.cube"
             p.write_text("\n".join(lines), encoding="utf-8")
             cube = ctb.CubeLUT.from_file(p)
             look = ctb.compile_cube(cube, self.scatter)
             blob = ctb.serialize_blook(look)
 
-        self.assertEqual(len(blob), 2108)
+        self.assertEqual(len(blob), 2144)
         magic, ver, flags = struct.unpack_from("<4sII", blob, 0)
         self.assertEqual(magic, b"BLOK")
-        self.assertEqual(ver, 1)
-        self.assertEqual(flags, 0x0F)
-        # Verify CRC32 matches C loader expectation
-        expected_crc = zlib.crc32(blob[:-4]) & 0xFFFFFFFF
-        actual_crc = struct.unpack_from("<I", blob, len(blob) - 4)[0]
-        self.assertEqual(actual_crc, expected_crc)
-        # Identity matrix close to diag(1024, 1024, 1024)
-        mat = look["matrix_main"]
-        for i in range(3):
-            for j in range(3):
-                target = 1024 if i == j else 0
-                self.assertAlmostEqual(mat[i * 3 + j], target, delta=2)
-        # Zero residual 3D LUT
-        for w in look["lut3d"]:
-            dy, dcr, dcb = ctb.unpack_lut3d_word(w)
-            self.assertLessEqual(abs(dy), 1)
-            self.assertLessEqual(abs(dcr), 1)
-            self.assertLessEqual(abs(dcb), 1)
+        self.assertEqual(ver, 2)
+        self.assertEqual(flags, 0x1F)
+        self.assertEqual(struct.unpack_from("<I", blob, 2140)[0], zlib.crc32(blob[:-4]) & 0xFFFFFFFF)
 
-    def test_recipes_json_builds_valid_blooks(self) -> None:
-        import json
+        mat = look["matrix_main"]
+        for row in range(3):
+            self.assertEqual(sum(mat[row * 3 : row * 3 + 3]), 1024)
+            self.assertAlmostEqual(mat[row * 3 + row], 1024, delta=15)
+
+        # Mid-grey lattice node (y=2, cb=4, cr=4) must have near-zero dY residual
+        mid_slot = self.scatter[2 * 81 + 4 * 9 + 4]
+        dy, dcb, dcr = ctb.unpack_lut3d_word(look["lut3d"][mid_slot])
+        self.assertLessEqual(abs(dy), 3)
+        self.assertLessEqual(abs(dcb), 2)
+        self.assertLessEqual(abs(dcr), 2)
+
+    def test_recipes_json_valid_unique_slots_and_blook_v2(self) -> None:
         specs = json.loads((ROOT / "presets" / "recipes.json").read_text(encoding="utf-8"))
-        self.assertGreaterEqual(len(specs), 5)
+        seen_slots = set()
         for spec in specs:
+            slot = spec.get("creative_style_slot")
+            if slot is not None:
+                self.assertIn(slot, ctb.VALID_CUSTOM_STYLE_SLOTS)
+                self.assertNotIn(slot, seen_slots)
+                seen_slots.add(slot)
             look = ctb.make_parametric_recipe(spec, self.scatter)
             blob = ctb.serialize_blook(look)
-            self.assertEqual(len(blob), 2108)
-            self.assertEqual(struct.unpack_from("<I", blob, 2104)[0], zlib.crc32(blob[:-4]) & 0xFFFFFFFF)
+            self.assertEqual(len(blob), 2144)
+            self.assertEqual(struct.unpack_from("<I", blob, 2140)[0], zlib.crc32(blob[:-4]) & 0xFFFFFFFF)
+        # Ensure all 5 valid custom slots are populated
+        self.assertEqual(seen_slots, ctb.VALID_CUSTOM_STYLE_SLOTS)
+
+    def test_unknown_cube_keyword_reports_line_number(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "bad.cube"
+            p.write_text("LUT_3D_SIZE 2\nBOGUS_DIRECTIVE 123\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                ctb.CubeLUT.from_file(p)
+            self.assertIn(":2:", str(ctx.exception))
 
 
 if __name__ == "__main__":

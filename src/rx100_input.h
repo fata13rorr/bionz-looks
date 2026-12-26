@@ -41,9 +41,14 @@
 #define KEY_TACT_FN             0x00007095u /* Fn button */
 #define KEY_TACT_5WAY_ALL       0x000070C3u /* 5-way D-Pad + Center bitmask */
 #define KEY_USB_JACK            0x07000001u
+#define KEY_OTHER_KURU_LEFT     0x10000000u
+#define KEY_OTHER_KURU_RIGHT    0x10000001u
 #define KEY_OTHER_WHEEL_LEFT    0x10000003u
 #define KEY_OTHER_WHEEL_RIGHT   0x10000004u
-#define KEY_OTHER_WHEEL         0x10000016u
+#define KEY_OTHER_RING_LEFT     0x10000007u
+#define KEY_OTHER_RING_RIGHT    0x10000008u
+#define KEY_OTHER_RING          0x10000013u /* Front lens Control Ring */
+#define KEY_OTHER_WHEEL         0x10000016u /* Rear Control Wheel */
 
 /* 5-way bitmasks from libObj.so @ 0x255d04 (handles both low and high byte forms) */
 #define FIVEWAY_UP_MASK         0x0101u
@@ -69,6 +74,11 @@ enum {
     KSLOT_WHEEL,
     KSLOT_WHEEL_L,
     KSLOT_WHEEL_R,
+    KSLOT_KURU_L,
+    KSLOT_KURU_R,
+    KSLOT_RING,
+    KSLOT_RING_L,
+    KSLOT_RING_R,
     KSLOT_COUNT
 };
 
@@ -88,7 +98,12 @@ static const uint32_t KSLOT_CODES[KSLOT_COUNT] = {
     KEY_TACT_DISP,
     KEY_OTHER_WHEEL,
     KEY_OTHER_WHEEL_LEFT,
-    KEY_OTHER_WHEEL_RIGHT
+    KEY_OTHER_WHEEL_RIGHT,
+    KEY_OTHER_KURU_LEFT,
+    KEY_OTHER_KURU_RIGHT,
+    KEY_OTHER_RING,
+    KEY_OTHER_RING_LEFT,
+    KEY_OTHER_RING_RIGHT
 };
 
 #define MAX_CACHED_PAGES 16
@@ -389,11 +404,13 @@ static inline void rx100_input_set_inhibit(struct rx100_input_ctx *ctx, int kslo
     }
 }
 
-/* Inhibit/release all directional + rear control wheel keys while Film Picker Menu is open */
+/* Inhibit/release all directional, rear wheel & front lens ring keys while menu is open */
 static inline void rx100_input_set_menu_inhibit(struct rx100_input_ctx *ctx, uint8_t inh) {
     static const int menu_slots[] = {
         KSLOT_5WAY, KSLOT_UP, KSLOT_DOWN, KSLOT_LEFT, KSLOT_RIGHT,
-        KSLOT_ENTER, KSLOT_DISP, KSLOT_WHEEL, KSLOT_WHEEL_L, KSLOT_WHEEL_R
+        KSLOT_ENTER, KSLOT_DISP,
+        KSLOT_WHEEL, KSLOT_WHEEL_L, KSLOT_WHEEL_R, KSLOT_KURU_L, KSLOT_KURU_R,
+        KSLOT_RING, KSLOT_RING_L, KSLOT_RING_R
     };
     int changed = 0;
     for (unsigned i = 0; i < sizeof(menu_slots) / sizeof(menu_slots[0]); i++) {
@@ -404,6 +421,42 @@ static inline void rx100_input_set_menu_inhibit(struct rx100_input_ctx *ctx, uin
         }
     }
     if (changed) armv6_dsb();
+}
+
+/* Consume a single rotary pulse from a tracked dial slot (only call while menu_inhibit=1) */
+static inline uint32_t rx100_input_consume_slot(struct rx100_input_ctx *ctx, int kslot) {
+    if (kslot < 0 || kslot >= KSLOT_COUNT || !ctx->key_st2_ptr[kslot]) return 0u;
+    uint32_t st = *ctx->key_st2_ptr[kslot];
+    if (st == 0u || st >= 0x7FFFFFFCu) return 0u;
+    *ctx->key_st2_ptr[kslot] = 0u;
+    armv6_dsb();
+    return st;
+}
+
+static inline int rx100_input_consume_dial(struct rx100_input_ctx *ctx,
+                                           int slot_main, int slot_l, int slot_r,
+                                           uint32_t *out_raw) {
+    if (out_raw) *out_raw = 0u;
+    uint32_t l = rx100_input_consume_slot(ctx, slot_l);
+    uint32_t r = rx100_input_consume_slot(ctx, slot_r);
+    if (l) { if (out_raw) *out_raw = l; return -1; }
+    if (r) { if (out_raw) *out_raw = r; return +1; }
+    uint32_t m = rx100_input_consume_slot(ctx, slot_main);
+    if (!m) return 0;
+    if (out_raw) *out_raw = m;
+    /* Sony combined rotary status: 1 or negative = CCW (-1), 2 or positive = CW (+1) */
+    if (m == 1u || (int32_t)m < 0) return -1;
+    return +1;
+}
+
+static inline int rx100_input_consume_wheel(struct rx100_input_ctx *ctx, uint32_t *out_raw) {
+    int d = rx100_input_consume_dial(ctx, KSLOT_WHEEL, KSLOT_WHEEL_L, KSLOT_WHEEL_R, out_raw);
+    if (d != 0) return d;
+    return rx100_input_consume_dial(ctx, -1, KSLOT_KURU_L, KSLOT_KURU_R, out_raw);
+}
+
+static inline int rx100_input_consume_ring(struct rx100_input_ctx *ctx, uint32_t *out_raw) {
+    return rx100_input_consume_dial(ctx, KSLOT_RING, KSLOT_RING_L, KSLOT_RING_R, out_raw);
 }
 
 static inline void rx100_input_release_all(struct rx100_input_ctx *ctx) {

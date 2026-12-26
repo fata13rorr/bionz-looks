@@ -14,7 +14,16 @@
 #define SYS_O_CREAT  0100
 #define SYS_O_TRUNC  01000
 #define SYS_O_APPEND 02000
+#define SYS_O_DIRECTORY 040000
 #define SYS_O_SYNC   04010000
+
+struct sys_dirent64 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[1];
+};
 
 #define SYS_PROT_READ  1
 #define SYS_PROT_WRITE 2
@@ -117,6 +126,10 @@ static inline long sys_close(int fd) {
     return sys_call1(6, fd);
 }
 
+static inline long sys_getdents64(int fd, void *buf, uint32_t len) {
+    return sys_call3(217, fd, (long)buf, (long)len);
+}
+
 static inline void *sys_mmap2(void *addr, uint32_t len, int prot, int flags, int fd, uint32_t pgoff) {
     long r = sys_call6(192, (long)addr, (long)len, prot, flags, fd, (long)pgoff);
     if ((unsigned long)r > (unsigned long)-4096L) {
@@ -184,6 +197,9 @@ static inline long sys_read(int fd, void *buf, uint32_t len) { return read(fd, b
 static inline long sys_write(int fd, const void *buf, uint32_t len) { return write(fd, buf, len); }
 static inline long sys_open(const char *path, int flags, int mode) { return open(path, flags, mode); }
 static inline long sys_close(int fd) { return close(fd); }
+static inline long sys_getdents64(int fd, void *buf, uint32_t len) {
+    (void)fd; (void)buf; (void)len; return 0;
+}
 static inline void *sys_mmap2(void *a, uint32_t l, int p, int f, int fd, uint32_t pg) {
     return mmap(a, l, p, f, fd, (off_t)pg << 12);
 }

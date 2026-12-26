@@ -13,22 +13,24 @@ In-camera Fujifilm/Kodak film simulations, custom on-screen HUD & 13-look Film P
 
 ## Features
 
-### 1. Custom On-Screen HUD & 13-Look Film Picker Menu (`rx100_isp_test hud`)
-Operated entirely with one thumb in Live View — **without touching Sony's menus or flashing firmware**:
-- **Short-tap `?` (Trash button):** Instant **Quick Shift** to the next film look + crisp top-center HUD pill badge.
-- **Hold `?` (~0.4s):** Opens the translucent **BIONZ LOOKS** 13-look Film Picker Menu directly on the RX100 II LCD:
-  - **5-way Up / Down (or Left / Right):** Instant `<1 ms` cursor glide + hold auto-repeat with `176 ms` apply debounce.
-  - **Center (OK):** Confirm look and close menu.
+### 1. Custom On-Screen HUD, Scrollable Film Picker & Live Strength Control (`rx100_isp_test hud`)
+Operated entirely with one hand in Live View — **without touching Sony's menus or flashing firmware**:
+- **Short-tap `?` (Trash button):** Instant **Quick Shift** to the next film look + crisp top-center HUD pill badge (shows `"CLASSIC CHROME"` or `"CLASSIC CHROME 70%"`).
+- **Hold `?` (~0.4s):** Rescans `/mnt/LOOKS` on your SD card and opens the translucent **BIONZ LOOKS** scrollable Film Picker Menu (up to **48 looks**):
+  - **5-way Up / Down** or **Rear Control Wheel:** Instant `<1 ms` cursor glide + hold auto-repeat with `176 ms` apply debounce.
+  - **5-way Left / Right** or **Front Lens Control Ring:** Dial **Look Strength (`10% – 100%`)** live — smoothly blends Gamma, 3×3 Color Matrix, and 405-point 3D LUT deltas against Stock Sony with a live orange strength bar!
+  - **Center (OK):** Confirm look & strength and close menu.
   - **`?` / `MENU` / `Fn` / Half-shutter (`S1`):** Close menu cleanly.
+- **Dynamic SD Card Look Loader (`/mnt/LOOKS/`):** Drop any custom `.cube`-compiled `.blook` files into `/LOOKS/` on your SD card — they automatically appear in the picker with a cyan `SD` badge (plus `3D` badge for 3D LUT looks) the next time you hold `?`!
 - **Smart Context Awareness:** Automatically disarms in Sony's `MENU`, `Playback` (so Trash deletes photos normally in Gallery), and `USB` screens.
 - **Flicker-Free 60 Hz OSD Overlay:** Renders into off-screen RGBA4444 shadow buffers and runs dense 8×8 band-healing sync across both `/dev/stream` OSD planes so blinking Sony Live View icons never punch holes through the menu.
-- **SRAM Self-Healing:** Automatically re-applies your active look after wake from sleep or returning from Playback.
+- **SRAM Self-Healing:** Automatically re-applies your active look & strength after wake from sleep or returning from Playback.
 
 ### 2. Live Creative Style Menu Watcher (`rx100_isp_test watch`)
 Alternative mode that polls Sony's built-in Creative Style setting (`0x01070175`) via `/usr/bin/bk.elf` and maps each built-in style (`Vivid`, `Portrait`, `Landscape`, `Sunset`, `B&W`) to a custom `.blook` preset (`Standard` restores stock Sony).
 
-### 3. 12 Calibrated Film Simulation Presets (`presets/recipes.json`)
-All presets are calibrated against the RX100 II's live stock Standard Q10 color matrix (`[1252, -257, 29; -98, 1227, -105; 37, -256, 1244]`) and real hardware 9-segment gamma layout `(2, 2, 4, 3, 4, 4, 3, 4, 3)`:
+### 3. 12 Calibrated Film Simulation Presets (with Hue-Selective 405-Point 3D LUTs)
+All 10 color film presets combine a custom 9-segment Gamma curve, calibrated 3×3 Q10 Color Matrix (pre-composed against the RX100 II's live stock Standard matrix `[1252, -257, 29; -98, 1227, -105; 37, -256, 1244]`), and a **405-point (`5×9×9`) hue-selective hardware 3D LUT** (`0xF4017000`, verified `bad=0` live on RX100 II):
 
 | Menu # | Slot File | Look Name | Character |
 | :---: | :--- | :--- | :--- |

@@ -591,21 +591,42 @@ def make_parametric_recipe(spec: dict, scatter: Sequence[int]) -> dict:
         hi_cb = float(t.get("highlight_cb", 0.0))
         hi_cr = float(t.get("highlight_cr", 0.0))
         dy_bias = float(t.get("dy_bias", 0.0))
+        hue_tweaks = t.get("hue_tweaks", [])
         for yi in range(5):
             yf = yi / 4.0
             for cbi in range(9):
                 u_cb = (cbi - 4) * 32.0
                 cb_lin = chroma_code_to_linear(u_cb)
-                u_cb_out = chroma_linear_to_code(clamp(cb_lin * cb_gain, -0.5, 0.5))
-                dcb_gain = (u_cb_out - u_cb) * LUT_CHROMA_DELTA_SCALE
                 for cri in range(9):
                     u_cr = (cri - 4) * 32.0
                     cr_lin = chroma_code_to_linear(u_cr)
-                    u_cr_out = chroma_linear_to_code(clamp(cr_lin * cr_gain, -0.5, 0.5))
-                    dcr_gain = (u_cr_out - u_cr) * LUT_CHROMA_DELTA_SCALE
-                    dcb = dcb_gain + (1.0 - yf) * shadow_cb + yf * hi_cb
-                    dcr = dcr_gain + (1.0 - yf) * shadow_cr + yf * hi_cr
-                    word, clipped = pack_lut3d_word(dy_bias, dcb, dcr)
+                    cb_t = cb_lin * cb_gain
+                    cr_t = cr_lin * cr_gain
+                    dy_t = dy_bias
+                    if hue_tweaks:
+                        rad = math.hypot(cb_t, cr_t)
+                        if rad > 1e-4:
+                            ang = math.degrees(math.atan2(cr_t, cb_t))
+                            sat_mul = 1.0
+                            ang_shift = 0.0
+                            for tw in hue_tweaks:
+                                center = float(tw["angle_deg"])
+                                width = max(5.0, float(tw.get("width_deg", 45.0)))
+                                diff = ((ang - center + 180.0) % 360.0) - 180.0
+                                w = math.exp(-0.5 * (diff / (width * 0.5)) ** 2)
+                                if w > 1e-4:
+                                    sat_mul *= 1.0 + (float(tw.get("sat_gain", 1.0)) - 1.0) * w
+                                    ang_shift += float(tw.get("hue_shift_deg", 0.0)) * w
+                                    dy_t += float(tw.get("luma_shift", 0.0)) * w * min(1.0, rad * 3.5)
+                            new_ang = math.radians(ang + ang_shift)
+                            new_rad = rad * sat_mul
+                            cb_t = new_rad * math.cos(new_ang)
+                            cr_t = new_rad * math.sin(new_ang)
+                    u_cb_out = chroma_linear_to_code(clamp(cb_t, -0.5, 0.5))
+                    u_cr_out = chroma_linear_to_code(clamp(cr_t, -0.5, 0.5))
+                    dcb = (u_cb_out - u_cb) * LUT_CHROMA_DELTA_SCALE + (1.0 - yf) * shadow_cb + yf * hi_cb
+                    dcr = (u_cr_out - u_cr) * LUT_CHROMA_DELTA_SCALE + (1.0 - yf) * shadow_cr + yf * hi_cr
+                    word, clipped = pack_lut3d_word(dy_t, dcb, dcr)
                     if clipped:
                         clipped_count += 1
                     slot = scatter[yi * 81 + cbi * 9 + cri]

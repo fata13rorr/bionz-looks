@@ -506,9 +506,9 @@ static inline void isp_write_lut(const struct isp_mmio *m, const uint32_t *lut,
         armv6_dsb();
         if (lc[0] == 0u) {
             lc[0]  = 1u;    /* 0xF4015D00: 3D LUT master enable */
-            lc[12] = 0x20u; /* 0xF4015D30: 100% strength/gain */
-            lc[13] = 0x20u; /* 0xF4015D34: secondary gain (live stock = 0x20) */
-            lc[14] = 1u;    /* 0xF4015D38: active flag (live stock = 1) */
+            lc[12] = 0x20u; /* 0xF4015D30: 100% primary gain */
+            lc[13] = 0x20u; /* 0xF4015D34: 100% secondary gain */
+            lc[14] = 1u;    /* 0xF4015D38: active flag */
             armv6_dsb();
         }
     }
@@ -665,20 +665,46 @@ static inline void isp_rb_check(struct isp_readback *rb, uint32_t blk, uint32_t 
     rb->bad_blocks |= 1u << blk;
 }
 
+static inline int32_t sign_extend_7(uint32_t v) {
+    v &= 0x7Fu;
+    if (v & 0x40u) v |= 0xFFFFFF80u;
+    return (int32_t)v;
+}
+
+static inline uint32_t blend_lut3d_word(uint32_t stock_w, uint32_t look_w, uint32_t pct) {
+    int32_t sy  = sign_extend_7(stock_w >> 16);
+    int32_t scb = sign_extend_7(stock_w >> 8);
+    int32_t scr = sign_extend_7(stock_w);
+    int32_t ly  = sign_extend_7(look_w >> 16);
+    int32_t lcb = sign_extend_7(look_w >> 8);
+    int32_t lcr = sign_extend_7(look_w);
+    int32_t p   = (int32_t)pct;
+    int32_t dy  = sy  + ((ly  - sy)  * p + (ly  >= sy  ? 50 : -50)) / 100;
+    int32_t dcb = scb + ((lcb - scb) * p + (lcb >= scb ? 50 : -50)) / 100;
+    int32_t dcr = scr + ((lcr - scr) * p + (lcr >= scr ? 50 : -50)) / 100;
+    if (dy  < -64) dy  = -64; else if (dy  > 63) dy  = 63;
+    if (dcb < -64) dcb = -64; else if (dcb > 63) dcb = 63;
+    if (dcr < -64) dcr = -64; else if (dcr > 63) dcr = 63;
+    return (((uint32_t)dy & 0x7Fu) << 16) | (((uint32_t)dcb & 0x7Fu) << 8) | ((uint32_t)dcr & 0x7Fu);
+}
+
 /*
- * Apply a validated `.blook` v2 to RX100 II hardware ISP SRAM (RAM-only).
+ * Apply a validated `.blook` v2 to RX100 II hardware ISP SRAM (RAM-only) at `strength_pct`
+ * (0..100, linearly blending gamma, matrices, and 3D LUT deltas against `snap`).
  * `snap` must come from isp_take_stock_snapshot() just before this call; persist it first so
  * the look stays restorable if this process dies. Nothing is modified until every DDR and
  * MMIO region is mapped and every check passed. ISP_OK means "written"; `rb` then tells
  * whether every word of every enabled block still read back after the 60 ms settle.
  */
-static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
-                                  const struct isp_snapshot *snap, struct isp_readback *rb) {
+static inline int isp_apply_blook_strength(uint32_t avcam_pa, const struct blook_v2 *blk,
+                                           const struct isp_snapshot *snap, uint32_t strength_pct,
+                                           struct isp_readback *rb) {
     rb->bad_blocks = rb->bad_words = 0;
     rb->first_block = rb->first_index = rb->first_want = rb->first_got = 0;
     if (blook_validate(blk) != 0) return ISP_ERR_BLOOK;
     if (!avcam_pa_in_bounds(avcam_pa)) return ISP_ERR_PA;
     if (!isp_snapshot_usable(snap)) return ISP_ERR_IMPLAUSIBLE;
+    if (strength_pct > 100u) strength_pct = 100u;
 
     const uint32_t blocks  = isp_blocks_from_flags(blk->flags);
     const int      compose = (blk->flags & BLOOK_MATRIX_COMPOSE) != 0u;
@@ -687,7 +713,20 @@ static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
         return ISP_ERR_LV_IDLE;
     }
 
-    /* Effective matrices */
+    /* Effective gamma, matrices, and 3D LUT (blended with stock when strength_pct < 100) */
+    uint32_t eff_gamma[BLOOK_GAMMA_COUNT];
+    for (uint32_t i = 0; i < BLOOK_GAMMA_COUNT; i++) {
+        if (strength_pct >= 100u) {
+            eff_gamma[i] = blk->gamma[i];
+        } else {
+            int32_t sg = (int32_t)(snap->gamma[i] & 0x3FFu);
+            int32_t lg = (int32_t)(blk->gamma[i] & 0x3FFu);
+            int32_t v  = sg + ((lg - sg) * (int32_t)strength_pct + (lg >= sg ? 50 : -50)) / 100;
+            if (v < 0) v = 0; else if (v > 1023) v = 1023;
+            eff_gamma[i] = (uint32_t)v;
+        }
+    }
+
     int32_t eff_main[9];
     int16_t eff_lv[9];
     int32_t look[9], stock[9], tmp[9];
@@ -695,10 +734,32 @@ static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
     for (int i = 0; i < 9; i++) look[i] = blk->matrix_main[i];
     if (compose) mat3_mul_q10_i32(look, stock, eff_main);
     else for (int i = 0; i < 9; i++) eff_main[i] = look[i];
+    if (strength_pct < 100u) {
+        for (int i = 0; i < 9; i++) {
+            int32_t d = eff_main[i] - stock[i];
+            eff_main[i] = clamp_s13(stock[i] + (d * (int32_t)strength_pct + (d >= 0 ? 50 : -50)) / 100);
+        }
+    }
+
     for (int i = 0; i < 9; i++) { look[i] = blk->matrix_lv[i]; stock[i] = snap->matrix_lv[i]; }
     if (compose) mat3_mul_q10_i32(look, stock, tmp);
     else for (int i = 0; i < 9; i++) tmp[i] = look[i];
+    if (strength_pct < 100u) {
+        for (int i = 0; i < 9; i++) {
+            int32_t d = tmp[i] - stock[i];
+            tmp[i] = clamp_s13(stock[i] + (d * (int32_t)strength_pct + (d >= 0 ? 50 : -50)) / 100);
+        }
+    }
     for (int i = 0; i < 9; i++) eff_lv[i] = (int16_t)tmp[i];
+
+    uint32_t eff_lut[BLOOK_LUT3D_COUNT];
+    if (blocks & (1u << ISP_BLK_LUT)) {
+        for (uint32_t i = 0; i < BLOOK_LUT3D_COUNT; i++) {
+            eff_lut[i] = (strength_pct >= 100u)
+                ? blk->lut3d[i]
+                : blend_lut3d_word(0u, blk->lut3d[i], strength_pct);
+        }
+    }
 
     int fd = (int)sys_open("/dev/mem", SYS_O_RDWR | SYS_O_SYNC, 0);
     if (fd < 0) return ISP_ERR_DEVMEM;
@@ -746,7 +807,7 @@ static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
     /* 2. Write SRAM */
     if (m.gam.ptr) {
         volatile uint32_t *gam = (volatile uint32_t *)m.gam.ptr;
-        for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) gam[i] = blk->gamma[i];
+        for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) gam[i] = eff_gamma[i];
     }
     if (m.mat.ptr) {
         volatile uint32_t *mat = (volatile uint32_t *)m.mat.ptr;
@@ -758,14 +819,14 @@ static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
         for (uint32_t i = 0; i < 6u; i++) lv[2u + i] = lv_want[i];
     }
     armv6_dsb();
-    if (m.wen.ptr) isp_write_lut(&m, blk->lut3d, 1, 0);
+    if (m.wen.ptr) isp_write_lut(&m, eff_lut, 1, 0);
 
     /* 3. Settle, then compare every word (masked to the bits this block owns) */
     sys_sleep_ms(60u);
     if (m.gam.ptr) {
         const volatile uint32_t *gam = (const volatile uint32_t *)m.gam.ptr;
         for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) {
-            isp_rb_check(rb, ISP_BLK_GAMMA, i, blk->gamma[i], gam[i] & 0x3FFu);
+            isp_rb_check(rb, ISP_BLK_GAMMA, i, eff_gamma[i], gam[i] & 0x3FFu);
         }
     }
     if (m.mat.ptr) {
@@ -790,7 +851,7 @@ static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
             uint32_t woff = CXD4132_LUT3D_BANKS[b].word_offset;
             uint32_t cnt  = CXD4132_LUT3D_BANKS[b].word_count;
             for (uint32_t i = 0; i < cnt; i++) {
-                isp_rb_check(rb, ISP_BLK_LUT, woff + i, blk->lut3d[woff + i], bk[i] & 0x007F7F7Fu);
+                isp_rb_check(rb, ISP_BLK_LUT, woff + i, eff_lut[woff + i], bk[i] & 0x007F7F7Fu);
             }
         }
         *wen = 0u;
@@ -804,6 +865,11 @@ out_writers:
     for (int i = 0; i < ISP_BLK_COUNT; i++) devmem_close_region(&rw[i]);
     sys_close(fd);
     return rc;
+}
+
+static inline int isp_apply_blook(uint32_t avcam_pa, const struct blook_v2 *blk,
+                                  const struct isp_snapshot *snap, struct isp_readback *rb) {
+    return isp_apply_blook_strength(avcam_pa, blk, snap, 100u, rb);
 }
 
 static inline int load_blook_file(const char *path, struct blook_v2 *out) {

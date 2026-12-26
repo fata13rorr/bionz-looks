@@ -13,8 +13,11 @@
  *   InfraInput->+0x18 : desc_arr  (0x30-byte entries, key_code at +0x08)
  *   InfraInput->+0x1c : num_keys  (485)
  *   InfraInput->+0x24 : state_arr (0x24-byte entries, status at +0x08, inhibit byte at +0x20)
- *   InfraInput->+0x44 : uint8_t global UI event mute (RecvThread @ 0x16d6f0 drops UI events
- *                       AFTER updating state_arr[idx], so our menu sees all keys cleanly!)
+ *   InfraInput->+0x44 : uint8_t ilog_play (RecvThread @ 0x16d6f0 drops ALL events before
+ *                       state_arr updates when non-zero; MUST remain 0! Per-key inhibit at
+ *                       state_arr[i]+0x20 is checked in EventThread @ 0x16cd64 AFTER
+ *                       state_arr[i].status is updated at 0x16cc52, suppressing Sony UI
+ *                       callbacks while keeping state_arr[i].status 100% live!)
  */
 
 #include <stdint.h>
@@ -23,15 +26,24 @@
 #define LIBOBJ_INFRAINPUT_OFF   0x00FBB9A0u
 
 /* Verified live RX100 II physical key codes */
+#define KEY_TACT_UP             0x00000003u
+#define KEY_TACT_LEFT           0x00000015u
+#define KEY_TACT_DOWN           0x00000030u
 #define KEY_TACT_MENU           0x000001ABu
+#define KEY_TACT_ENTER          0x000001ACu
+#define KEY_TACT_RIGHT          0x000001AFu
 #define KEY_TACT_STARTSTOP      0x000001F0u
 #define KEY_RELEASE_LOCK        0x000001F1u /* Shutter S1 half-press */
 #define KEY_RELEASE_CAP         0x000000A7u /* Shutter S2 full-press */
 #define KEY_TACT_PLAY           0x000001F7u
 #define KEY_TACT_DELETE         0x000001F8u /* ? / Trash button */
+#define KEY_TACT_DISP           0x000001F9u
 #define KEY_TACT_FN             0x00007095u /* Fn button */
 #define KEY_TACT_5WAY_ALL       0x000070C3u /* 5-way D-Pad + Center bitmask */
 #define KEY_USB_JACK            0x07000001u
+#define KEY_OTHER_WHEEL_LEFT    0x10000003u
+#define KEY_OTHER_WHEEL_RIGHT   0x10000004u
+#define KEY_OTHER_WHEEL         0x10000016u
 
 /* 5-way bitmasks from libObj.so @ 0x255d04 (handles both low and high byte forms) */
 #define FIVEWAY_UP_MASK         0x0101u
@@ -48,6 +60,15 @@ enum {
     KSLOT_MENU,
     KSLOT_S1,
     KSLOT_USB,
+    KSLOT_UP,
+    KSLOT_DOWN,
+    KSLOT_LEFT,
+    KSLOT_RIGHT,
+    KSLOT_ENTER,
+    KSLOT_DISP,
+    KSLOT_WHEEL,
+    KSLOT_WHEEL_L,
+    KSLOT_WHEEL_R,
     KSLOT_COUNT
 };
 
@@ -58,7 +79,16 @@ static const uint32_t KSLOT_CODES[KSLOT_COUNT] = {
     KEY_TACT_PLAY,
     KEY_TACT_MENU,
     KEY_RELEASE_LOCK,
-    KEY_USB_JACK
+    KEY_USB_JACK,
+    KEY_TACT_UP,
+    KEY_TACT_DOWN,
+    KEY_TACT_LEFT,
+    KEY_TACT_RIGHT,
+    KEY_TACT_ENTER,
+    KEY_TACT_DISP,
+    KEY_OTHER_WHEEL,
+    KEY_OTHER_WHEEL_LEFT,
+    KEY_OTHER_WHEEL_RIGHT
 };
 
 #define MAX_CACHED_PAGES 16
@@ -79,7 +109,7 @@ struct rx100_input_ctx {
     int page_count;
     volatile uint32_t *key_st2_ptr[KSLOT_COUNT];
     volatile uint8_t  *key_inh_ptr[KSLOT_COUNT];
-    volatile uint8_t  *global_mute_ptr;
+    volatile uint8_t  *ilog_play_ptr;
 };
 
 static inline int str_has_substr(const char *hay, uint32_t hlen, const char *needle) {
@@ -275,7 +305,7 @@ static inline int rx100_input_open(struct rx100_input_ctx *ctx) {
     ctx->fb_pa[0] = 0u;
     ctx->fb_pa[1] = 0u;
     ctx->page_count = 0;
-    ctx->global_mute_ptr = 0;
+    ctx->ilog_play_ptr = 0;
     for (int i = 0; i < KSLOT_COUNT; i++) {
         ctx->key_st2_ptr[i] = 0;
         ctx->key_inh_ptr[i] = 0;
@@ -302,11 +332,11 @@ static inline int rx100_input_open(struct rx100_input_ctx *ctx) {
     if (pa_read_u32_tmp(ctx->mem_fd, pm_va_to_pa(ctx->pm_fd, inst_va + 0x24u), &state_va) != 0) return -5;
     if (num_keys == 0u || num_keys > 1024u) return -6;
 
-    /* Map InfraInput* + 0x44 (global UI event mute flag) at exact VIPT color */
-    uint32_t mute_va = inst_va + 0x44u;
-    uint32_t mute_pa = pm_va_to_pa(ctx->pm_fd, mute_va);
-    if (mute_pa) {
-        ctx->global_mute_ptr = (volatile uint8_t *)map_vipt_page(ctx, mute_va, mute_pa);
+    /* Map InfraInput* + 0x44 (ilog_play) ONLY so release_all can clear any stuck flag */
+    uint32_t ilog_va = inst_va + 0x44u;
+    uint32_t ilog_pa = pm_va_to_pa(ctx->pm_fd, ilog_va);
+    if (ilog_pa) {
+        ctx->ilog_play_ptr = (volatile uint8_t *)map_vipt_page(ctx, ilog_va, ilog_pa);
     }
 
     /* Locate & permanently map exact VIPT-coherent pointers for all tracked keys */
@@ -339,6 +369,17 @@ static inline uint32_t rx100_input_status(const struct rx100_input_ctx *ctx, int
     return st2;
 }
 
+/* Unified 5-way navigation state (combines 0x70C3 bitmask + individual tactile fallbacks) */
+static inline uint32_t rx100_input_read_nav(const struct rx100_input_ctx *ctx) {
+    uint32_t fw = rx100_input_status(ctx, KSLOT_5WAY);
+    if (rx100_input_status(ctx, KSLOT_UP))    fw |= FIVEWAY_UP_MASK;
+    if (rx100_input_status(ctx, KSLOT_DOWN))  fw |= FIVEWAY_DOWN_MASK;
+    if (rx100_input_status(ctx, KSLOT_LEFT))  fw |= FIVEWAY_LEFT_MASK;
+    if (rx100_input_status(ctx, KSLOT_RIGHT)) fw |= FIVEWAY_RIGHT_MASK;
+    if (rx100_input_status(ctx, KSLOT_ENTER)) fw |= FIVEWAY_CENTER_MASK;
+    return fw;
+}
+
 /* Re-asserts directly against live RAM (no stale local cache!) */
 static inline void rx100_input_set_inhibit(struct rx100_input_ctx *ctx, int kslot, uint8_t inh) {
     if (kslot < 0 || kslot >= KSLOT_COUNT || !ctx->key_inh_ptr[kslot]) return;
@@ -348,16 +389,27 @@ static inline void rx100_input_set_inhibit(struct rx100_input_ctx *ctx, int kslo
     }
 }
 
-static inline void rx100_input_set_global_mute(struct rx100_input_ctx *ctx, uint8_t mute) {
-    if (!ctx->global_mute_ptr) return;
-    if (*ctx->global_mute_ptr != mute) {
-        *ctx->global_mute_ptr = mute;
-        armv6_dsb();
+/* Inhibit/release all directional + rear control wheel keys while Film Picker Menu is open */
+static inline void rx100_input_set_menu_inhibit(struct rx100_input_ctx *ctx, uint8_t inh) {
+    static const int menu_slots[] = {
+        KSLOT_5WAY, KSLOT_UP, KSLOT_DOWN, KSLOT_LEFT, KSLOT_RIGHT,
+        KSLOT_ENTER, KSLOT_DISP, KSLOT_WHEEL, KSLOT_WHEEL_L, KSLOT_WHEEL_R
+    };
+    int changed = 0;
+    for (unsigned i = 0; i < sizeof(menu_slots) / sizeof(menu_slots[0]); i++) {
+        int s = menu_slots[i];
+        if (ctx->key_inh_ptr[s] && *ctx->key_inh_ptr[s] != inh) {
+            *ctx->key_inh_ptr[s] = inh;
+            changed = 1;
+        }
     }
+    if (changed) armv6_dsb();
 }
 
 static inline void rx100_input_release_all(struct rx100_input_ctx *ctx) {
-    rx100_input_set_global_mute(ctx, 0u);
+    if (ctx->ilog_play_ptr && *ctx->ilog_play_ptr != 0u) {
+        *ctx->ilog_play_ptr = 0u;
+    }
     for (int k = 0; k < KSLOT_COUNT; k++) {
         if (ctx->key_inh_ptr[k]) {
             *ctx->key_inh_ptr[k] = 0u;

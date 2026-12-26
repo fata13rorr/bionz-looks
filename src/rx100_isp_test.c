@@ -691,6 +691,9 @@ static int do_hud(uint32_t pa) {
         return 1;
     }
 
+    /* Ensure no stale inhibits or ilog_play flag remain from any prior run */
+    rx100_input_release_all(&inp);
+
     tiny_puts_fd(log, "hud start pid=");
     tiny_putdec_fd(log, mypid);
     tiny_puts_fd(log, " fb0="); tiny_puthex_fd(log, fb0_pa);
@@ -704,9 +707,14 @@ static int do_hud(uint32_t pa) {
     int active_custom = 0;
     uint32_t active_g0 = 0, active_m0 = 0;
 
-    uint32_t prev_del = 0, prev_5way = 0, prev_play = 0, prev_s1 = 0, prev_menu = 0, prev_fn = 0;
+    uint32_t prev_del  = rx100_input_status(&inp, KSLOT_DELETE);
+    uint32_t prev_5way = rx100_input_read_nav(&inp);
+    uint32_t prev_play = rx100_input_status(&inp, KSLOT_PLAY);
+    uint32_t prev_s1   = rx100_input_status(&inp, KSLOT_S1);
+    uint32_t prev_menu = rx100_input_status(&inp, KSLOT_MENU);
+    uint32_t prev_fn   = rx100_input_status(&inp, KSLOT_FN);
     uint32_t del_hold_ticks = 0;
-    int del_hold_fired = 0;
+    int del_hold_fired = (prev_del != 0u) ? 1 : 0; /* require clean release if held on startup */
     uint32_t fw_hold_ticks = 0;
     int pending_apply_ticks = 0;
     uint32_t stock_pill_ticks = 0;
@@ -719,8 +727,8 @@ static int do_hud(uint32_t pa) {
         /*
          * Robust Live View detection across all aspect ratios (3:2, 4:3, 16:9, 1:1) and DISP modes:
          * Sample 4 well-separated interior points outside pillarboxes and outside Sony's edge icons.
-         * Full-screen opaque UI (USB Mode, Sony MENU, Help Guide) covers ALL 4 points in BOTH planes;
-         * Live View always leaves at least one of these 4 points transparent.
+         * Require transparency in BOTH planes (&&) so USB Mode / Sony MENU / Help Guide
+         * (opaque front buffer + stale transparent back buffer) NEVER falsely trigger Live View!
          */
         static const uint32_t lv_pts[4] = {
             140u * OSD_WIDTH + 180u,
@@ -730,14 +738,23 @@ static int do_hud(uint32_t pa) {
         };
         int is_liveview = 0;
         if (menu_open) {
-            /* Our own menu covers these interior points; check outside menu at (110,140) & (530,140) */
-            is_liveview = ((osd.fb[0][140u * OSD_WIDTH + 110u] & 0xFu) == 0u ||
-                           (osd.fb[1][140u * OSD_WIDTH + 110u] & 0xFu) == 0u ||
-                           (osd.fb[0][140u * OSD_WIDTH + 530u] & 0xFu) == 0u ||
-                           (osd.fb[1][140u * OSD_WIDTH + 530u] & 0xFu) == 0u);
+            /* Our own menu covers interior points; check outside menu at (110,140) & (530,140) */
+            uint32_t pL = 140u * OSD_WIDTH + 110u;
+            uint32_t pR = 140u * OSD_WIDTH + 530u;
+            int l_ok = (osd.count >= 2)
+                ? (((osd.fb[0][pL] & 0xFu) == 0u) && ((osd.fb[1][pL] & 0xFu) == 0u))
+                : ((osd.fb[0][pL] & 0xFu) == 0u);
+            int r_ok = (osd.count >= 2)
+                ? (((osd.fb[0][pR] & 0xFu) == 0u) && ((osd.fb[1][pR] & 0xFu) == 0u))
+                : ((osd.fb[0][pR] & 0xFu) == 0u);
+            is_liveview = (l_ok || r_ok);
         } else {
             for (int p = 0; p < 4; p++) {
-                if ((osd.fb[0][lv_pts[p]] & 0xFu) == 0u || (osd.fb[1][lv_pts[p]] & 0xFu) == 0u) {
+                uint32_t pt = lv_pts[p];
+                int ok = (osd.count >= 2)
+                    ? (((osd.fb[0][pt] & 0xFu) == 0u) && ((osd.fb[1][pt] & 0xFu) == 0u))
+                    : ((osd.fb[0][pt] & 0xFu) == 0u);
+                if (ok) {
                     is_liveview = 1;
                     break;
                 }
@@ -745,7 +762,7 @@ static int do_hud(uint32_t pa) {
         }
 
         uint32_t del  = rx100_input_status(&inp, KSLOT_DELETE);
-        uint32_t fw   = rx100_input_status(&inp, KSLOT_5WAY);
+        uint32_t fw   = rx100_input_read_nav(&inp);
         uint32_t play = rx100_input_status(&inp, KSLOT_PLAY);
         uint32_t s1   = rx100_input_status(&inp, KSLOT_S1);
         uint32_t mbtn = rx100_input_status(&inp, KSLOT_MENU);
@@ -757,8 +774,7 @@ static int do_hud(uint32_t pa) {
             if (menu_open) {
                 menu_open = 0;
                 osd_clear_menu(&osd);
-                rx100_input_set_global_mute(&inp, 0u);
-                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+                rx100_input_set_menu_inhibit(&inp, 0u);
             }
         }
         if ((s1 && !prev_s1) || (fn && !prev_fn)) {
@@ -766,15 +782,13 @@ static int do_hud(uint32_t pa) {
             if (menu_open) {
                 menu_open = 0;
                 osd_clear_menu(&osd);
-                rx100_input_set_global_mute(&inp, 0u);
-                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+                rx100_input_set_menu_inhibit(&inp, 0u);
             }
         }
         if (mbtn && !prev_menu && menu_open) {
             menu_open = 0;
             osd_clear_menu(&osd);
-            rx100_input_set_global_mute(&inp, 0u);
-            rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+            rx100_input_set_menu_inhibit(&inp, 0u);
         }
 
         /* Only inhibit ?/Trash in Live View shooting mode so it opens our picker cleanly */
@@ -788,13 +802,14 @@ static int do_hud(uint32_t pa) {
         }
         if (armed) {
             rx100_input_set_inhibit(&inp, KSLOT_DELETE, 1u);
-            rx100_input_set_global_mute(&inp, menu_open ? 1u : 0u);
+            if (menu_open) {
+                rx100_input_set_menu_inhibit(&inp, 1u);
+            }
         } else {
-            rx100_input_set_global_mute(&inp, 0u);
             rx100_input_set_inhibit(&inp, KSLOT_DELETE, 0u);
             if (menu_open) {
                 menu_open = 0;
-                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+                rx100_input_set_menu_inhibit(&inp, 0u);
             }
             if (pill_drawn) pill_drawn = 0;
         }
@@ -811,8 +826,7 @@ static int do_hud(uint32_t pa) {
                 if (del && !prev_del) {
                     menu_open = 0;
                     osd_clear_menu(&osd);
-                    rx100_input_set_global_mute(&inp, 0u);
-                    rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+                    rx100_input_set_menu_inhibit(&inp, 0u);
                     if (active_idx > 0) {
                         osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
                         pill_drawn = 1;
@@ -836,8 +850,11 @@ static int do_hud(uint32_t pa) {
                             menu_open = 1;
                             idle_ticks = 0;
                             cursor = active_idx;
-                            rx100_input_set_global_mute(&inp, 1u);
-                            rx100_input_set_inhibit(&inp, KSLOT_5WAY, 1u);
+                            if (pill_drawn) {
+                                osd_clear_pill(&osd);
+                                pill_drawn = 0;
+                            }
+                            rx100_input_set_menu_inhibit(&inp, 1u);
                             osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
                             tiny_puts_fd(log, "menu open (hold ?)\n");
                         }
@@ -863,7 +880,7 @@ static int do_hud(uint32_t pa) {
 
         if (menu_open) {
             idle_ticks++;
-            /* Instant (<1ms) cursor move on edge + smooth auto-repeat when held */
+            /* Instant (<1ms) cursor move on edge + smooth auto-repeat when held (@ 16ms / 60Hz) */
             int nav_fire = 0;
             if (fw != 0u) {
                 if (fw != prev_5way) {
@@ -871,8 +888,8 @@ static int do_hud(uint32_t pa) {
                     nav_fire = 1;
                 } else {
                     fw_hold_ticks++;
-                    /* Auto-repeat after 275ms (11 ticks @ 25ms), then every 125ms (5 ticks) */
-                    if (fw_hold_ticks >= 11u && ((fw_hold_ticks - 11u) % 5u) == 0u) {
+                    /* Auto-repeat after 288ms (18 ticks @ 16ms), then every 112ms (7 ticks) */
+                    if (fw_hold_ticks >= 18u && ((fw_hold_ticks - 18u) % 7u) == 0u) {
                         nav_fire = 1;
                     }
                 }
@@ -884,11 +901,11 @@ static int do_hud(uint32_t pa) {
                 idle_ticks = 0;
                 if (fw & (FIVEWAY_UP_MASK | FIVEWAY_LEFT_MASK)) {
                     cursor = (cursor + HUD_LOOK_COUNT - 1) % HUD_LOOK_COUNT;
-                    pending_apply_ticks = 7; /* 175ms debounce so rapid taps never drop */
+                    pending_apply_ticks = 11; /* 176ms debounce so rapid taps never drop */
                     osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
                 } else if (fw & (FIVEWAY_DOWN_MASK | FIVEWAY_RIGHT_MASK)) {
                     cursor = (cursor + 1) % HUD_LOOK_COUNT;
-                    pending_apply_ticks = 7;
+                    pending_apply_ticks = 11;
                     osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
                 } else if ((fw & FIVEWAY_CENTER_MASK) && fw != prev_5way) {
                     pending_apply_ticks = 0;
@@ -899,8 +916,7 @@ static int do_hud(uint32_t pa) {
                     }
                     menu_open = 0;
                     osd_clear_menu(&osd);
-                    rx100_input_set_global_mute(&inp, 0u);
-                    rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+                    rx100_input_set_menu_inhibit(&inp, 0u);
                     if (active_idx > 0) {
                         osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
                         pill_drawn = 1;
@@ -922,8 +938,8 @@ static int do_hud(uint32_t pa) {
                         osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
                     }
                 }
-            } else if (idle_ticks > 400u) {
-                /* 10-second auto-close safety watchdog (@ 25ms tick) */
+            } else if (idle_ticks > 625u) {
+                /* 10-second auto-close safety watchdog (@ 16ms tick) */
                 if (cursor != active_idx) {
                     if (hud_apply_index(log, pa, cursor, &active_custom, &active_g0, &active_m0) == ISP_OK) {
                         active_idx = cursor;
@@ -932,8 +948,7 @@ static int do_hud(uint32_t pa) {
                 pending_apply_ticks = 0;
                 menu_open = 0;
                 osd_clear_menu(&osd);
-                rx100_input_set_global_mute(&inp, 0u);
-                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+                rx100_input_set_menu_inhibit(&inp, 0u);
                 if (active_idx > 0) {
                     osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
                     pill_drawn = 1;
@@ -941,19 +956,19 @@ static int do_hud(uint32_t pa) {
                 tiny_puts_fd(log, "menu auto-close\n");
             }
             if (menu_open) {
-                /* Fast 8x8 band-healing sync wipes out any blinking Sony icon inside menu rect */
+                /* 60Hz dense 8x8 band-healing sync wipes out any blinking Sony icon inside menu rect */
                 osd_refresh_menu_if_dirty(&osd);
             }
         } else {
             pending_apply_ticks = 0;
             fw_hold_ticks = 0;
-            /* Keep compact top-center pill visible without flicker */
+            /* Keep compact top-center pill rock-solid without flicker */
             if (is_liveview && !in_playback) {
                 if (active_idx > 0) {
                     if (!pill_drawn) {
                         osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
                         pill_drawn = 1;
-                    } else if ((tick % 3u) == 0u) {
+                    } else {
                         osd_refresh_pill_if_dirty(&osd);
                     }
                 } else if (stock_pill_ticks > 0u) {
@@ -961,7 +976,7 @@ static int do_hud(uint32_t pa) {
                     if (stock_pill_ticks == 0u) {
                         osd_clear_pill(&osd);
                         pill_drawn = 0;
-                    } else if ((tick % 3u) == 0u) {
+                    } else {
                         osd_refresh_pill_if_dirty(&osd);
                     }
                 }
@@ -983,7 +998,7 @@ static int do_hud(uint32_t pa) {
         prev_menu = mbtn;
         prev_fn   = fn;
         tick++;
-        sys_sleep_ms(menu_open ? 25u : 40u);
+        sys_sleep_ms(menu_open ? 16u : 40u);
     }
     return 0;
 }

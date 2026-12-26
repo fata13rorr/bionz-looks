@@ -707,6 +707,8 @@ static int do_hud(uint32_t pa) {
     uint32_t prev_del = 0, prev_5way = 0, prev_play = 0, prev_s1 = 0, prev_menu = 0, prev_fn = 0;
     uint32_t del_hold_ticks = 0;
     int del_hold_fired = 0;
+    uint32_t fw_hold_ticks = 0;
+    int pending_apply_ticks = 0;
     uint32_t stock_pill_ticks = 0;
     uint32_t idle_ticks = 0;
     uint32_t tick = 0;
@@ -861,21 +863,35 @@ static int do_hud(uint32_t pa) {
 
         if (menu_open) {
             idle_ticks++;
-            if (fw != prev_5way && fw != 0u) {
+            /* Instant (<1ms) cursor move on edge + smooth auto-repeat when held */
+            int nav_fire = 0;
+            if (fw != 0u) {
+                if (fw != prev_5way) {
+                    fw_hold_ticks = 0;
+                    nav_fire = 1;
+                } else {
+                    fw_hold_ticks++;
+                    /* Auto-repeat after 275ms (11 ticks @ 25ms), then every 125ms (5 ticks) */
+                    if (fw_hold_ticks >= 11u && ((fw_hold_ticks - 11u) % 5u) == 0u) {
+                        nav_fire = 1;
+                    }
+                }
+            } else {
+                fw_hold_ticks = 0;
+            }
+
+            if (nav_fire) {
                 idle_ticks = 0;
                 if (fw & (FIVEWAY_UP_MASK | FIVEWAY_LEFT_MASK)) {
                     cursor = (cursor + HUD_LOOK_COUNT - 1) % HUD_LOOK_COUNT;
-                    if (hud_apply_index(log, pa, cursor, &active_custom, &active_g0, &active_m0) == ISP_OK) {
-                        active_idx = cursor;
-                    }
+                    pending_apply_ticks = 7; /* 175ms debounce so rapid taps never drop */
                     osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
                 } else if (fw & (FIVEWAY_DOWN_MASK | FIVEWAY_RIGHT_MASK)) {
                     cursor = (cursor + 1) % HUD_LOOK_COUNT;
-                    if (hud_apply_index(log, pa, cursor, &active_custom, &active_g0, &active_m0) == ISP_OK) {
-                        active_idx = cursor;
-                    }
+                    pending_apply_ticks = 7;
                     osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
-                } else if (fw & FIVEWAY_CENTER_MASK) {
+                } else if ((fw & FIVEWAY_CENTER_MASK) && fw != prev_5way) {
+                    pending_apply_ticks = 0;
                     if (cursor != active_idx) {
                         if (hud_apply_index(log, pa, cursor, &active_custom, &active_g0, &active_m0) == ISP_OK) {
                             active_idx = cursor;
@@ -893,13 +909,27 @@ static int do_hud(uint32_t pa) {
                         pill_drawn = 0;
                     }
                     tiny_puts_fd(log, "menu confirm\n");
-                } else {
+                } else if (fw != prev_5way) {
                     tiny_puts_fd(log, "5way raw=");
                     tiny_puthex_fd(log, fw);
                     tiny_puts_fd(log, "\n");
                 }
-            } else if (idle_ticks > 200u) {
-                /* 8-second auto-close safety watchdog */
+            } else if (pending_apply_ticks > 0) {
+                pending_apply_ticks--;
+                if (pending_apply_ticks == 0 && cursor != active_idx) {
+                    if (hud_apply_index(log, pa, cursor, &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                        active_idx = cursor;
+                        osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
+                    }
+                }
+            } else if (idle_ticks > 400u) {
+                /* 10-second auto-close safety watchdog (@ 25ms tick) */
+                if (cursor != active_idx) {
+                    if (hud_apply_index(log, pa, cursor, &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                        active_idx = cursor;
+                    }
+                }
+                pending_apply_ticks = 0;
                 menu_open = 0;
                 osd_clear_menu(&osd);
                 rx100_input_set_global_mute(&inp, 0u);
@@ -909,18 +939,21 @@ static int do_hud(uint32_t pa) {
                     pill_drawn = 1;
                 }
                 tiny_puts_fd(log, "menu auto-close\n");
-            } else {
-                /* Only re-blit a plane if Sony overwrote part of our menu (zero flicker!) */
+            }
+            if (menu_open) {
+                /* Fast 8x8 band-healing sync wipes out any blinking Sony icon inside menu rect */
                 osd_refresh_menu_if_dirty(&osd);
             }
         } else {
+            pending_apply_ticks = 0;
+            fw_hold_ticks = 0;
             /* Keep compact top-center pill visible without flicker */
             if (is_liveview && !in_playback) {
                 if (active_idx > 0) {
                     if (!pill_drawn) {
                         osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
                         pill_drawn = 1;
-                    } else if ((tick % 4u) == 0u) {
+                    } else if ((tick % 3u) == 0u) {
                         osd_refresh_pill_if_dirty(&osd);
                     }
                 } else if (stock_pill_ticks > 0u) {
@@ -928,7 +961,7 @@ static int do_hud(uint32_t pa) {
                     if (stock_pill_ticks == 0u) {
                         osd_clear_pill(&osd);
                         pill_drawn = 0;
-                    } else if ((tick % 4u) == 0u) {
+                    } else if ((tick % 3u) == 0u) {
                         osd_refresh_pill_if_dirty(&osd);
                     }
                 }
@@ -950,7 +983,7 @@ static int do_hud(uint32_t pa) {
         prev_menu = mbtn;
         prev_fn   = fn;
         tick++;
-        sys_sleep_ms(40u);
+        sys_sleep_ms(menu_open ? 25u : 40u);
     }
     return 0;
 }

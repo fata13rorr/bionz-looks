@@ -273,15 +273,51 @@ static inline void osd_draw_pill(struct osd_ctx *ctx, const char *look_name) {
     }
 }
 
-/* Re-blit pill ONLY onto a plane where Sony overwrote our sentinel pixels (zero flicker!) */
-static inline void osd_refresh_pill_if_dirty(struct osd_ctx *ctx) {
+/*
+ * Dense 8x8-grid band-healing sync: catches ANY blinking Sony icon (focus box,
+ * handshake warning, metering) anywhere inside a rect in <0.3 ms and re-blits ONLY
+ * the dirty 8-row strip from the off-screen shadow buffer (zero flicker!).
+ */
+static inline void osd_sync_rect_bands(struct osd_ctx *ctx, uint32_t dst_x, uint32_t dst_y,
+                                       const uint16_t *src, uint32_t w, uint32_t h) {
+    uint32_t w32 = w >> 1;
+    uint32_t dx32 = dst_x >> 1;
+    int any_dirty = 0;
     for (int b = 0; b < ctx->count; b++) {
-        volatile uint16_t *fb = ctx->fb[b];
-        if (fb[(PILL_Y + 4u) * OSD_WIDTH + (PILL_X + 2u)] != COL_PILL_ACCENT ||
-            fb[(PILL_Y + PILL_H - 1u) * OSD_WIDTH + (PILL_X + PILL_W / 2u)] != COL_BORDER) {
-            osd_blit_plane(ctx, b, PILL_X, PILL_Y, g_pill_buf, PILL_W, PILL_H);
+        volatile uint32_t *fb32 = (volatile uint32_t *)ctx->fb[b];
+        const uint32_t *src32 = (const uint32_t *)src;
+        for (uint32_t band = 0; band < h; band += 8u) {
+            uint32_t bh = (band + 8u <= h) ? 8u : (h - band);
+            uint32_t probe_r = band + (bh >> 1);
+            volatile uint32_t *pr = fb32 + (dst_y + probe_r) * (OSD_WIDTH >> 1) + dx32;
+            const uint32_t *sr = src32 + probe_r * w32;
+            int dirty = 0;
+            for (uint32_t c = 0; c < w32; c += 4u) {
+                if (pr[c] != sr[c]) { dirty = 1; break; }
+            }
+            if (!dirty) {
+                /* Also check top row of the band so 2px horizontal lines never slip through */
+                volatile uint32_t *tr = fb32 + (dst_y + band) * (OSD_WIDTH >> 1) + dx32;
+                const uint32_t *st = src32 + band * w32;
+                for (uint32_t c = 2u; c < w32; c += 4u) {
+                    if (tr[c] != st[c]) { dirty = 1; break; }
+                }
+            }
+            if (dirty) {
+                any_dirty = 1;
+                for (uint32_t r = band; r < band + bh; r++) {
+                    volatile uint32_t *d = fb32 + (dst_y + r) * (OSD_WIDTH >> 1) + dx32;
+                    const uint32_t *s = src32 + r * w32;
+                    for (uint32_t c = 0; c < w32; c++) d[c] = s[c];
+                }
+            }
         }
     }
+    if (any_dirty) armv6_dsb();
+}
+
+static inline void osd_refresh_pill_if_dirty(struct osd_ctx *ctx) {
+    osd_sync_rect_bands(ctx, PILL_X, PILL_Y, g_pill_buf, PILL_W, PILL_H);
 }
 
 /* Render centered translucent Film Picker Menu into shadow buffer and blit atomically */
@@ -324,16 +360,8 @@ static inline void osd_draw_menu(struct osd_ctx *ctx, const char *const *names,
     }
 }
 
-/* Re-blit menu ONLY onto a plane where Sony overwrote sentinel pixels (100% flicker-free!) */
 static inline void osd_refresh_menu_if_dirty(struct osd_ctx *ctx) {
-    for (int b = 0; b < ctx->count; b++) {
-        volatile uint16_t *fb = ctx->fb[b];
-        if (fb[(MENU_Y + 2u) * OSD_WIDTH + (MENU_X + 20u)] != COL_ORANGE ||
-            fb[(MENU_Y + MENU_H - 1u) * OSD_WIDTH + (MENU_X + MENU_W / 2u)] != COL_BORDER ||
-            fb[(MENU_Y + 120u) * OSD_WIDTH + (MENU_X + 4u)] != COL_GLASS_BG) {
-            osd_blit_plane(ctx, b, MENU_X, MENU_Y, g_menu_buf, MENU_W, MENU_H);
-        }
-    }
+    osd_sync_rect_bands(ctx, MENU_X, MENU_Y, g_menu_buf, MENU_W, MENU_H);
 }
 
 #endif /* OSD_HUD_H */

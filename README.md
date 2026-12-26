@@ -5,6 +5,10 @@ In-camera Fujifilm/Kodak film simulations, custom on-screen HUD & 13-look Film P
 > **Status: Verified Live on Hardware (Live View LCD + 20MP JPEGs, `bad=0`).**
 > **Zero Brick Risk (100% RAM-Only):** `rx100_isp_test` never writes to `/system`, `/usr`, or `/setting`. All ISP register patches, OSD overlays, and button hooks live strictly in RAM. **To undo everything and return 100% to factory stock at any time, pull the battery for ~10 seconds** (note: the power switch may only warm-suspend via `warm.mode=2`).
 
+<p align="center">
+  <img src="docs/images/rx100m2_film_picker.jpg" alt="Custom BIONZ LOOKS 13-look Film Picker Menu running live on Sony RX100 II LCD" width="520" />
+</p>
+
 ---
 
 ## Features

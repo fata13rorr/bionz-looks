@@ -736,6 +736,7 @@ static int do_hud(uint32_t pa) {
             if (menu_open) {
                 menu_open = 0;
                 osd_clear_menu(&osd);
+                rx100_input_set_global_mute(&inp, 0u);
                 rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
             }
         }
@@ -744,19 +745,23 @@ static int do_hud(uint32_t pa) {
             if (menu_open) {
                 menu_open = 0;
                 osd_clear_menu(&osd);
+                rx100_input_set_global_mute(&inp, 0u);
                 rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
             }
         }
         if (mbtn && !prev_menu && menu_open) {
             menu_open = 0;
             osd_clear_menu(&osd);
+            rx100_input_set_global_mute(&inp, 0u);
             rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
         }
 
         /* Only inhibit ?/Trash in Live View shooting mode so it opens our picker cleanly */
         if (is_liveview && !in_playback) {
             rx100_input_set_inhibit(&inp, KSLOT_DELETE, 1u);
+            rx100_input_set_global_mute(&inp, menu_open ? 1u : 0u);
         } else {
+            rx100_input_set_global_mute(&inp, 0u);
             rx100_input_set_inhibit(&inp, KSLOT_DELETE, 0u);
             if (menu_open) {
                 menu_open = 0;
@@ -777,6 +782,7 @@ static int do_hud(uint32_t pa) {
                 if (del && !prev_del) {
                     menu_open = 0;
                     osd_clear_menu(&osd);
+                    rx100_input_set_global_mute(&inp, 0u);
                     rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
                     if (active_idx > 0) {
                         osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
@@ -801,6 +807,7 @@ static int do_hud(uint32_t pa) {
                             menu_open = 1;
                             idle_ticks = 0;
                             cursor = active_idx;
+                            rx100_input_set_global_mute(&inp, 1u);
                             rx100_input_set_inhibit(&inp, KSLOT_5WAY, 1u);
                             osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
                             tiny_puts_fd(log, "menu open (hold ?)\n");
@@ -849,6 +856,7 @@ static int do_hud(uint32_t pa) {
                     }
                     menu_open = 0;
                     osd_clear_menu(&osd);
+                    rx100_input_set_global_mute(&inp, 0u);
                     rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
                     if (active_idx > 0) {
                         osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
@@ -867,6 +875,7 @@ static int do_hud(uint32_t pa) {
                 /* 8-second auto-close safety watchdog */
                 menu_open = 0;
                 osd_clear_menu(&osd);
+                rx100_input_set_global_mute(&inp, 0u);
                 rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
                 if (active_idx > 0) {
                     osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);

@@ -2,15 +2,19 @@
 #define RX100_INPUT_H
 
 /*
- * Zero-libc live hardware button reader & temporary key-inhibit controller for Sony DSC-RX100M2.
+ * Zero-libc live hardware button reader & VIPT-cache-coherent key-inhibit controller
+ * for Sony DSC-RX100M2 (ARM11 MPCore, 32KB 4-way VIPT L1 cache = 8KB/way).
  *
- * Reads im.elf's InfraInput singleton state_arr in RAM via /proc/<pid>/pagemap -> /dev/mem.
- * Zero process injection, zero flash writes, zero ptrace!
+ * Reads/writes im.elf's InfraInput singleton in RAM via /proc/<pid>/pagemap -> /dev/mem
+ * using VIPT-color-matched persistent page mappings ((our_va & 0x3000) == (im_va & 0x3000))
+ * so writes are 100% hardware-coherent with im.elf across all 3 ARM11 MPCore CPUs!
  *
  * Verified live on RX100 II v1.10 (libObj.so @ base + 0x00fbb9a0):
  *   InfraInput->+0x18 : desc_arr  (0x30-byte entries, key_code at +0x08)
  *   InfraInput->+0x1c : num_keys  (485)
  *   InfraInput->+0x24 : state_arr (0x24-byte entries, status at +0x08, inhibit byte at +0x20)
+ *   InfraInput->+0x44 : uint8_t global UI event mute (RecvThread @ 0x16d6f0 drops UI events
+ *                       AFTER updating state_arr[idx], so our menu sees all keys cleanly!)
  */
 
 #include <stdint.h>
@@ -57,16 +61,25 @@ static const uint32_t KSLOT_CODES[KSLOT_COUNT] = {
     KEY_USB_JACK
 };
 
+#define MAX_CACHED_PAGES 16
+
+struct vipt_page {
+    uint32_t pa_pg;
+    uint32_t color;
+    void    *va;
+};
+
 struct rx100_input_ctx {
     int pm_fd;
     int mem_fd;
     uint32_t im_pid;
     uint32_t libobj_base;
     uint32_t fb_pa[2];
-    /* Pre-resolved physical addresses of each tracked key's status (+0x08) and inhibit (+0x20) */
-    uint32_t key_st2_pa[KSLOT_COUNT];
-    uint32_t key_inh_pa[KSLOT_COUNT];
-    uint8_t  key_inhibited[KSLOT_COUNT];
+    struct vipt_page pages[MAX_CACHED_PAGES];
+    int page_count;
+    volatile uint32_t *key_st2_ptr[KSLOT_COUNT];
+    volatile uint8_t  *key_inh_ptr[KSLOT_COUNT];
+    volatile uint8_t  *global_mute_ptr;
 };
 
 static inline int str_has_substr(const char *hay, uint32_t hlen, const char *needle) {
@@ -111,7 +124,7 @@ static inline void build_proc_path(uint32_t pid, const char *leaf, char out[48])
     out[i] = '\0';
 }
 
-/* Scan /proc/<pid>/cmdline for "im.elf" (typical PID ~429, scan 1..2500) */
+/* Scan /proc/<pid>/cmdline for "im.elf" (typical PID ~429, scan 100..2500) */
 static inline uint32_t find_im_elf_pid(void) {
     char path[48];
     char buf[64];
@@ -151,7 +164,6 @@ static inline int parse_im_maps(uint32_t pid, uint32_t *out_libobj, uint32_t out
             char c = chunk[i];
             if (c == '\n' || lpos + 1u >= sizeof(line)) {
                 line[lpos] = '\0';
-                /* Parse start-end perms offset ... */
                 uint32_t start = 0, end = 0, off = 0;
                 const char *p = line;
                 if (parse_hex_prefix(p, &start) == 0) {
@@ -203,23 +215,51 @@ static inline uint32_t pm_va_to_pa(int pm_fd, uint32_t va) {
     return (pfn << 12) | (va & 0xfffu);
 }
 
-static inline int pa_read_u32(int mem_fd, uint32_t pa, uint32_t *out) {
+/*
+ * Map a single 4KB page of im.elf's RAM at the EXACT same ARMv6 VIPT L1 cache color
+ * ((our_va & 0x3000) == (im_va & 0x3000)) so reads & writes share the exact same L1 set!
+ */
+static inline void *map_vipt_page(struct rx100_input_ctx *ctx, uint32_t im_va, uint32_t pa) {
+    uint32_t pa_pg = pa & ~0xfffu;
+    uint32_t want_color = im_va & 0x3000u;
+
+    for (int i = 0; i < ctx->page_count; i++) {
+        if (ctx->pages[i].pa_pg == pa_pg && ctx->pages[i].color == want_color) {
+            return (uint8_t *)ctx->pages[i].va + (pa & 0xfffu);
+        }
+    }
+    if (ctx->page_count >= MAX_CACHED_PAGES) return 0;
+
+    void *rejects[8];
+    int nrej = 0;
+    void *match = 0;
+
+    for (int tries = 0; tries < 8; tries++) {
+        void *p = sys_mmap2(0, 4096u, SYS_PROT_READ | SYS_PROT_WRITE,
+                            SYS_MAP_SHARED, ctx->mem_fd, pa_pg >> 12);
+        if (p == SYS_MAP_FAILED) break;
+        if ((((uint32_t)(uintptr_t)p) & 0x3000u) == want_color) {
+            match = p;
+            break;
+        }
+        rejects[nrej++] = p;
+    }
+    for (int i = 0; i < nrej; i++) sys_munmap(rejects[i], 4096u);
+    if (!match) return 0;
+
+    ctx->pages[ctx->page_count].pa_pg = pa_pg;
+    ctx->pages[ctx->page_count].color = want_color;
+    ctx->pages[ctx->page_count].va = match;
+    ctx->page_count++;
+    return (uint8_t *)match + (pa & 0xfffu);
+}
+
+static inline int pa_read_u32_tmp(int mem_fd, uint32_t pa, uint32_t *out) {
     if (!pa) return -1;
     uint32_t pg = pa & ~0xfffu;
     void *m = sys_mmap2(0, 4096u, SYS_PROT_READ, SYS_MAP_SHARED, mem_fd, pg >> 12);
     if (m == SYS_MAP_FAILED) return -2;
     *out = *(const volatile uint32_t *)((const uint8_t *)m + (pa & 0xfffu));
-    sys_munmap(m, 4096u);
-    return 0;
-}
-
-static inline int pa_write_u8(int mem_fd, uint32_t pa, uint8_t val) {
-    if (!pa) return -1;
-    uint32_t pg = pa & ~0xfffu;
-    void *m = sys_mmap2(0, 4096u, SYS_PROT_READ | SYS_PROT_WRITE, SYS_MAP_SHARED, mem_fd, pg >> 12);
-    if (m == SYS_MAP_FAILED) return -2;
-    *(volatile uint8_t *)((uint8_t *)m + (pa & 0xfffu)) = val;
-    armv6_dsb();
     sys_munmap(m, 4096u);
     return 0;
 }
@@ -231,10 +271,11 @@ static inline int rx100_input_open(struct rx100_input_ctx *ctx) {
     ctx->libobj_base = 0u;
     ctx->fb_pa[0] = 0u;
     ctx->fb_pa[1] = 0u;
+    ctx->page_count = 0;
+    ctx->global_mute_ptr = 0;
     for (int i = 0; i < KSLOT_COUNT; i++) {
-        ctx->key_st2_pa[i] = 0u;
-        ctx->key_inh_pa[i] = 0u;
-        ctx->key_inhibited[i] = 0u;
+        ctx->key_st2_ptr[i] = 0;
+        ctx->key_inh_ptr[i] = 0;
     }
 
     ctx->im_pid = find_im_elf_pid();
@@ -244,65 +285,93 @@ static inline int rx100_input_open(struct rx100_input_ctx *ctx) {
     char pm_path[48];
     build_proc_path(ctx->im_pid, "pagemap", pm_path);
     ctx->pm_fd = (int)sys_open(pm_path, SYS_O_RDONLY, 0);
-    /* Normal cached /dev/mem so reads/writes stay coherent with im.elf's L1 cache on ARMv6 */
+    /* Cached /dev/mem + exact VIPT color matching = 100% L1 coherent with im.elf */
     ctx->mem_fd = (int)sys_open("/dev/mem", SYS_O_RDWR, 0);
     if (ctx->pm_fd < 0 || ctx->mem_fd < 0) return -3;
 
     uint32_t inst_pa = pm_va_to_pa(ctx->pm_fd, ctx->libobj_base + LIBOBJ_INFRAINPUT_OFF);
     uint32_t inst_va = 0u;
-    if (pa_read_u32(ctx->mem_fd, inst_pa, &inst_va) != 0 || inst_va < 0x40000000u) return -4;
+    if (pa_read_u32_tmp(ctx->mem_fd, inst_pa, &inst_va) != 0 || inst_va < 0x40000000u) return -4;
 
     uint32_t desc_va = 0u, num_keys = 0u, state_va = 0u;
-    if (pa_read_u32(ctx->mem_fd, pm_va_to_pa(ctx->pm_fd, inst_va + 0x18u), &desc_va) != 0) return -5;
-    if (pa_read_u32(ctx->mem_fd, pm_va_to_pa(ctx->pm_fd, inst_va + 0x1Cu), &num_keys) != 0) return -5;
-    if (pa_read_u32(ctx->mem_fd, pm_va_to_pa(ctx->pm_fd, inst_va + 0x24u), &state_va) != 0) return -5;
+    if (pa_read_u32_tmp(ctx->mem_fd, pm_va_to_pa(ctx->pm_fd, inst_va + 0x18u), &desc_va) != 0) return -5;
+    if (pa_read_u32_tmp(ctx->mem_fd, pm_va_to_pa(ctx->pm_fd, inst_va + 0x1Cu), &num_keys) != 0) return -5;
+    if (pa_read_u32_tmp(ctx->mem_fd, pm_va_to_pa(ctx->pm_fd, inst_va + 0x24u), &state_va) != 0) return -5;
     if (num_keys == 0u || num_keys > 1024u) return -6;
 
-    /* Locate exact state_arr physical addresses for all tracked keys */
+    /* Map InfraInput* + 0x44 (global UI event mute flag) at exact VIPT color */
+    uint32_t mute_va = inst_va + 0x44u;
+    uint32_t mute_pa = pm_va_to_pa(ctx->pm_fd, mute_va);
+    if (mute_pa) {
+        ctx->global_mute_ptr = (volatile uint8_t *)map_vipt_page(ctx, mute_va, mute_pa);
+    }
+
+    /* Locate & permanently map exact VIPT-coherent pointers for all tracked keys */
     int found = 0;
     for (uint32_t i = 0; i < num_keys; i++) {
         uint32_t code = 0u;
         uint32_t cpa = pm_va_to_pa(ctx->pm_fd, desc_va + i * 0x30u + 0x08u);
-        if (pa_read_u32(ctx->mem_fd, cpa, &code) != 0) continue;
+        if (pa_read_u32_tmp(ctx->mem_fd, cpa, &code) != 0) continue;
         for (int k = 0; k < KSLOT_COUNT; k++) {
             if (code == KSLOT_CODES[k]) {
-                uint32_t entry_va = state_va + i * 0x24u;
-                ctx->key_st2_pa[k] = pm_va_to_pa(ctx->pm_fd, entry_va + 0x08u);
-                ctx->key_inh_pa[k] = pm_va_to_pa(ctx->pm_fd, entry_va + 0x20u);
-                if (ctx->key_st2_pa[k] && ctx->key_inh_pa[k]) found++;
+                uint32_t st2_va = state_va + i * 0x24u + 0x08u;
+                uint32_t inh_va = state_va + i * 0x24u + 0x20u;
+                uint32_t st2_pa = pm_va_to_pa(ctx->pm_fd, st2_va);
+                uint32_t inh_pa = pm_va_to_pa(ctx->pm_fd, inh_va);
+                if (st2_pa && inh_pa) {
+                    ctx->key_st2_ptr[k] = (volatile uint32_t *)map_vipt_page(ctx, st2_va, st2_pa);
+                    ctx->key_inh_ptr[k] = (volatile uint8_t *)map_vipt_page(ctx, inh_va, inh_pa);
+                    if (ctx->key_st2_ptr[k] && ctx->key_inh_ptr[k]) found++;
+                }
             }
         }
     }
-    return (found >= 2 && ctx->key_st2_pa[KSLOT_DELETE] && ctx->key_st2_pa[KSLOT_5WAY]) ? 0 : -7;
+    return (found >= 2 && ctx->key_st2_ptr[KSLOT_DELETE] && ctx->key_st2_ptr[KSLOT_5WAY]) ? 0 : -7;
 }
 
 static inline uint32_t rx100_input_status(const struct rx100_input_ctx *ctx, int kslot) {
-    if (kslot < 0 || kslot >= KSLOT_COUNT || !ctx->key_st2_pa[kslot]) return 0u;
-    uint32_t st2 = 0u;
-    if (pa_read_u32(ctx->mem_fd, ctx->key_st2_pa[kslot], &st2) != 0) return 0u;
+    if (kslot < 0 || kslot >= KSLOT_COUNT || !ctx->key_st2_ptr[kslot]) return 0u;
+    uint32_t st2 = *ctx->key_st2_ptr[kslot];
     if (st2 == 0x7FFFFFFFu) return 0u;
     return st2;
 }
 
+/* Re-asserts directly against live RAM (no stale local cache!) */
 static inline void rx100_input_set_inhibit(struct rx100_input_ctx *ctx, int kslot, uint8_t inh) {
-    if (kslot < 0 || kslot >= KSLOT_COUNT || !ctx->key_inh_pa[kslot]) return;
-    if (ctx->key_inhibited[kslot] == inh) return;
-    if (pa_write_u8(ctx->mem_fd, ctx->key_inh_pa[kslot], inh) == 0) {
-        ctx->key_inhibited[kslot] = inh;
+    if (kslot < 0 || kslot >= KSLOT_COUNT || !ctx->key_inh_ptr[kslot]) return;
+    if (*ctx->key_inh_ptr[kslot] != inh) {
+        *ctx->key_inh_ptr[kslot] = inh;
+        armv6_dsb();
+    }
+}
+
+static inline void rx100_input_set_global_mute(struct rx100_input_ctx *ctx, uint8_t mute) {
+    if (!ctx->global_mute_ptr) return;
+    if (*ctx->global_mute_ptr != mute) {
+        *ctx->global_mute_ptr = mute;
+        armv6_dsb();
     }
 }
 
 static inline void rx100_input_release_all(struct rx100_input_ctx *ctx) {
+    rx100_input_set_global_mute(ctx, 0u);
     for (int k = 0; k < KSLOT_COUNT; k++) {
-        if (ctx->key_inh_pa[k]) {
-            (void)pa_write_u8(ctx->mem_fd, ctx->key_inh_pa[k], 0u);
-            ctx->key_inhibited[k] = 0u;
+        if (ctx->key_inh_ptr[k]) {
+            *ctx->key_inh_ptr[k] = 0u;
         }
     }
+    armv6_dsb();
 }
 
 static inline void rx100_input_close(struct rx100_input_ctx *ctx) {
     rx100_input_release_all(ctx);
+    for (int i = 0; i < ctx->page_count; i++) {
+        if (ctx->pages[i].va) {
+            sys_munmap(ctx->pages[i].va, 4096u);
+            ctx->pages[i].va = 0;
+        }
+    }
+    ctx->page_count = 0;
     if (ctx->pm_fd >= 0) { sys_close(ctx->pm_fd); ctx->pm_fd = -1; }
     if (ctx->mem_fd >= 0) { sys_close(ctx->mem_fd); ctx->mem_fd = -1; }
 }

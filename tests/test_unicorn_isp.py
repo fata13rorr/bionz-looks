@@ -60,7 +60,7 @@ FW_MEMCLR = 0xC364C604
 
 SNAP, LOG = "/tmp/rx100_stock_isp.bin", "/tmp/rx100_detached.log"
 
-STOCK_SEGS = (2, 2, 3, 4, 4, 4, 4, 3, 3)
+STOCK_SEGS = (2, 2, 4, 3, 4, 4, 3, 4, 3)
 STOCK_GAMMA = [min(1023, int(1023 * (i / 95) ** 0.5)) for i in range(96)]
 STOCK_MATRIX = [1500, -400, -76, -300, 1450, -126, -20, -500, 1544]
 STOCK_LUT = [(i * 37) & 0x007F7F7F for i in range(405)]
@@ -708,7 +708,7 @@ class TestRefusals(IspCase):
         self.assert_writers_stock()
 
     def test_gamma_segment_mismatch(self):
-        segs = (2, 2, 3, 4, 4, 4, 3, 4, 3)  # valid sum, different layout
+        segs = (2, 2, 3, 4, 4, 4, 4, 3, 3)  # valid sum, different layout
         self.assertEqual(sum(1 << s for s in segs), 96)
         self.cam.sony_write_gamma(segs=segs)
         self.stock = self.cam.mmio_dump()

@@ -27,10 +27,12 @@ class TestCubeToBlookV2(unittest.TestCase):
         knots = ctb.gamma_knot_inputs(ctb.STOCK_GAMMA_SEG_COUNTS)
         self.assertEqual(len(knots), 96)
         self.assertAlmostEqual(knots[0] * 2048, 0.0)
-        self.assertAlmostEqual(knots[16] * 2048, 32.0)
+        self.assertAlmostEqual(knots[8] * 2048, 16.0)
+        self.assertAlmostEqual(knots[24] * 2048, 32.0)
         self.assertAlmostEqual(knots[48] * 2048, 128.0)
         self.assertAlmostEqual(knots[64] * 2048, 256.0)
-        self.assertAlmostEqual(knots[80] * 2048, 512.0)
+        self.assertAlmostEqual(knots[72] * 2048, 512.0)
+        self.assertAlmostEqual(knots[88] * 2048, 1024.0)
         self.assertAlmostEqual(knots[95] * 2048, 1920.0)
 
     def test_lut3d_asymmetric_bit_positions(self) -> None:

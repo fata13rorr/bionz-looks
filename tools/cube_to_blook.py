@@ -38,10 +38,22 @@ BLOOK_VALID_FLAGS = (
 # Stock RX100 II Creative Style menu enum slots (1 = Standard / stock; 0 is invalid)
 VALID_CUSTOM_STYLE_SLOTS = frozenset({2, 7, 8, 9, 12})
 
-# Hardware 9-segment piecewise gamma layout (11-bit input 0..2047 -> 10-bit output 0..1023)
-STOCK_GAMMA_SEG_COUNTS = (2, 2, 3, 4, 4, 4, 4, 3, 3)  # sum(1 << n) == 96
+# Hardware 9-segment piecewise gamma layout (verified live on RX100M2 v1.10 at 0xF4015494)
+# Diffuse white (1023) sits around input ~1024/2048 (+1 stop highlight headroom in 1024..2047).
+STOCK_GAMMA_SEG_COUNTS = (2, 2, 4, 3, 4, 4, 3, 4, 3)  # sum(1 << n) == 96
 GAMMA_SEG_STARTS = (0, 8, 16, 32, 64, 128, 256, 512, 1024)
 GAMMA_SEG_WIDTHS = (8, 8, 16, 32, 64, 128, 256, 512, 1024)
+
+# Real stock Standard Creative Style 96-knot gamma curve captured live from RX100M2 0xF4015300
+STOCK_GAMMA_CURVE_96 = (
+    9, 19, 32, 42, 52, 62, 73, 85, 96, 106, 117, 127, 140, 150, 160, 171,
+    181, 193, 203, 213, 223, 232, 244, 253, 263, 272, 280, 291, 299, 308, 315, 325,
+    340, 354, 370, 383, 398, 410, 422, 435, 446, 458, 469, 479, 491, 501, 512, 521,
+    540, 557, 573, 588, 603, 617, 631, 645, 657, 669, 681, 692, 703, 713, 723, 733,
+    751, 767, 783, 798, 811, 823, 835, 848, 860, 871, 881, 891, 900, 908, 915, 922,
+    946, 966, 981, 992, 1002, 1012, 1021, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023,
+)
+STOCK_GAMMA_NORM_96 = tuple(v / 1023.0 for v in STOCK_GAMMA_CURVE_96)
 
 # Hardware 3D LUT delta scaling:
 # - Y axis is linear: nodes at 0, 64, 128, 192, 256; 1 dY step = 1/256.
@@ -340,6 +352,25 @@ def eval_piecewise_gamma(lin_x: float, knots: Sequence[float], gamma_out: Sequen
     return gamma_out[-1]
 
 
+def eval_remapped_gamma(srgb_val: float, gamma_out: Sequence[float]) -> float:
+    """Evaluate a stock-calibrated 96-knot gamma curve on an sRGB channel value in [0, 1]."""
+    v = clamp(srgb_val, 0.0, 1.0)
+    x0 = STOCK_GAMMA_NORM_96[0]
+    y0 = gamma_out[0]
+    if v <= x0:
+        # Preserve black lift while keeping identity curves exact at 0.0
+        black_y = clamp(y0 - x0, 0.0, 1.0)
+        t = v / x0 if x0 > 0.0 else 0.0
+        return black_y + t * (y0 - black_y)
+    for i in range(len(STOCK_GAMMA_NORM_96) - 1):
+        xa, xb = STOCK_GAMMA_NORM_96[i], STOCK_GAMMA_NORM_96[i + 1]
+        if xa <= v <= xb:
+            dx = xb - xa
+            t = 0.0 if dx <= 0.0 else (v - xa) / dx
+            return gamma_out[i] + t * (gamma_out[i + 1] - gamma_out[i])
+    return gamma_out[-1]
+
+
 def solve_3x3_neutral_constrained(xs: Sequence[Tuple[float, float, float]],
                                   ys: Sequence[Tuple[float, float, float]]) -> List[int]:
     """Fit a 3x3 linear matrix M (Q10) with every row constrained to sum to 1024 (neutral-preserving)."""
@@ -390,12 +421,12 @@ def compile_cube(cube: CubeLUT, scatter: Sequence[int], name: str | None = None,
         ro, go, bo = cube.sample(v, v, v)
         diag_out.append(clamp(KR * ro + KG * go + KB * bo, 0.0, 1.0))
 
-    # Build 96-knot hardware gamma SRAM at exact log2-spaced linear input knots
+    # Build 96-knot hardware gamma SRAM directly on top of Sony's live stock exposure curve
+    # so diffuse white (input ~1024/2048) and highlight headroom (1024..2047) stay calibrated.
     gamma_out_norm: List[float] = []
     gamma_96: List[int] = []
-    for lin_x in knots:
-        srgb_v = srgb_encode(lin_x)
-        ro, go, bo = cube.sample(srgb_v, srgb_v, srgb_v)
+    for srgb_stock in STOCK_GAMMA_NORM_96:
+        ro, go, bo = cube.sample(srgb_stock, srgb_stock, srgb_stock)
         lum = clamp(KR * ro + KG * go + KB * bo, 0.0, 1.0)
         gamma_out_norm.append(lum)
         gamma_96.append(int(round(lum * 1023.0)))
@@ -431,14 +462,14 @@ def compile_cube(cube: CubeLUT, scatter: Sequence[int], name: str | None = None,
                 rt, gt, bt = cube.sample(r_in, g_in, b_in)
                 yt, cbt, crt = rgb_to_ycbcr(rt, gt, bt)
 
-                # Actual hardware stage 1 (3x3 matrix) -> stage 2 (96-knot piecewise gamma)
+                # Actual hardware stage 1 (3x3 matrix) -> stage 2 (96-knot piecewise gamma over stock)
                 rl, gl, bl = srgb_decode(r_in), srgb_decode(g_in), srgb_decode(b_in)
                 rm = clamp((mat_q10[0] * rl + mat_q10[1] * gl + mat_q10[2] * bl) / 1024.0, 0.0, 1.0)
                 gm = clamp((mat_q10[3] * rl + mat_q10[4] * gl + mat_q10[5] * bl) / 1024.0, 0.0, 1.0)
                 bm = clamp((mat_q10[6] * rl + mat_q10[7] * gl + mat_q10[8] * bl) / 1024.0, 0.0, 1.0)
-                rg = eval_piecewise_gamma(rm, knots, gamma_out_norm)
-                gg = eval_piecewise_gamma(gm, knots, gamma_out_norm)
-                bg = eval_piecewise_gamma(bm, knots, gamma_out_norm)
+                rg = eval_remapped_gamma(srgb_encode(rm), gamma_out_norm)
+                gg = eval_remapped_gamma(srgb_encode(gm), gamma_out_norm)
+                bg = eval_remapped_gamma(srgb_encode(bm), gamma_out_norm)
                 yb, cbb, crb = rgb_to_ycbcr(rg, gg, bg)
 
                 dy = (yt - yb) * LUT_DY_SCALE
@@ -475,21 +506,20 @@ def make_parametric_recipe(spec: dict, scatter: Sequence[int]) -> dict:
     flags = 0
     knots = gamma_knot_inputs(STOCK_GAMMA_SEG_COUNTS)
 
-    # Piecewise 9-segment gamma curve (11-bit log2 knots -> 10-bit output)
-    gamma_96 = [int(round(srgb_encode(lin_x) * 1023.0)) for lin_x in knots]
+    # Piecewise 9-segment gamma curve built on top of RX100M2's live stock exposure curve
+    gamma_96 = list(STOCK_GAMMA_CURVE_96)
     if "gamma" in spec:
         g = spec["gamma"]
         mode = g.get("mode", "scurve")
         if mode == "invert":
-            gamma_96 = [1023 - int(round(srgb_encode(lin_x) * 1023.0)) for lin_x in knots]
+            gamma_96 = [1023 - v for v in STOCK_GAMMA_CURVE_96]
         else:
             contrast = float(g.get("contrast", 1.0))
             lift = float(g.get("lift", 0.0))
             rolloff = float(g.get("highlight_rolloff", 0.0))
             gamma_pow = float(g.get("power", 1.0))
             gamma_96 = []
-            for lin_x in knots:
-                x = srgb_encode(lin_x)
+            for x in STOCK_GAMMA_NORM_96:
                 x = clamp(x, 0.0, 1.0) ** gamma_pow
                 if abs(contrast - 1.0) > 1e-4:
                     if x < 0.5:

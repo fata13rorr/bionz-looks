@@ -2,10 +2,15 @@
 
 Verified by static disassembly of `Update_DSCRX100M2V110.exe` (SHA-256 `0621fe4cce53c80497fbae3647ed6da1b621c9b12d6c423a4100f3271d630e5f`), unpacked via `ma1co/fwtool.py`.
 
-> **Live hardware verification status (DSC-RX100M2):**
-> - **Verified on physical hardware:** `av-cam.bin` loads at `PA 0x83441000` (`ORIL` header + all four 32-byte writer signatures confirmed on both v1.00 live RAM and v1.10 binary), USB Service Mode (`senser`) + `readHasp()` + `readMemory()` + live BusyBox v1.13.4 root shell work, `/dev/mem` exists, `/tmp` is mounted on **NAND VFAT `/dev/nflasha7`** (`rw,sync,dirsync` — NOT tmpfs!), and the H10 source tables in the 9.3 MB live RAM dump (`0x83441000..0x83D84000`) confirm active matrix table `T = 0xC3AA2448` (`row_sums ≈ 1024`) and LUT source `0xC3AA2D48` (`max |dY,dCb,dCr| = 0, 33, 37`).
+> **Live hardware verification status (DSC-RX100M2 v1.10):**
+> - **Verified on physical hardware:**
+>   - `av-cam.bin` loads at `PA 0x83441000` (`ORIL` header + all four 32-byte writer signatures confirmed on both v1.00 and v1.10).
+>   - USB Service Mode (`senser`) + `readHasp()` + `readMemory()` + live BusyBox v1.13.4 root shell + `/dev/mem` mmap work.
+>   - `/tmp` is mounted on **NAND VFAT `/dev/nflasha7`** (`rw,sync,dirsync` — NOT tmpfs!).
+>   - Detached background execution (`run-detached`) survives USB unplug into Gallery, Live View, and still capture.
+>   - **Direct MMIO look injection works end-to-end on BOTH Live View LCD and saved 20MP JPEGs!** (`test_both_mat_swaprb.blook`: `stock snapshot: rc=0`, `apply: rc=0`, full word readback OK, 60s hold, `auto-restore: rc=0`, `exit code 0`).
+>   - Live ISP stock snapshot revealed real hardware gamma segment counts **`(2, 2, 4, 3, 4, 4, 3, 4, 3)`** at `0xF4015494`, diffuse white (`1023`) around input `~1024/2048` (+1 stop highlight headroom), live 16-bit Main Matrix (`0xF401550C`) & live 13-bit LV Matrix (`0xF401C308`) both populated (`[1252, -257, 29; -98, 1227, -105; 37, -256, 1244]`), and H10 source tables in live RAM (`T = 0xC3AA2448`, LUT source `0xC3AA2D48`).
 > - **v1.00 vs v1.10 diff (from live v1.00 dump vs official v1.10 `av-cam.bin`):** `0x000000..0x4264BC` (first 4.35 MB, covering the entire CamCore ISP/gamma/matrix/LUT code) has **zero code differences**; v1.10 changes are surgical lens/AF routines around `0x47B680`, `0x4A4560`, and `0x4BACD0`.
-> - **Still unverified on physical hardware:** `probe-mmio` ISP register read/clock-gating behavior, `run-detached` survival across USB unplug, and whether JPEGs use the direct or staged ISP path (H10).
 
 ## 1. Platform Summary
 
@@ -44,7 +49,7 @@ Register offsets match BIONZ X (`CXD90014` / A6000) identically, shifted from `0
 | :--- | :--- | :--- | :--- | :--- |
 | **Gamma SRAM** | `0xF4015300` | `0x180` B (`96 x u32`, 10-bit out) | `0xC3785F94` (`0x344F94`) | 9 piecewise log2 segments over 11-bit input |
 | **Gamma Control** | `0xF4015480` | `+0x00, +0x04, +0x08, +0x38` | `0xC3785F80` (`0x344F80`) | Control regs |
-| **Gamma Segment Counts** | `0xF4015494` | `9 x u32` log2 knot counts | `0xC3785F94` (`0x344F94`) | Stock `(2,2,3,4,4,4,4,3,3)`, starts `(0,8,16,32,64,128,256,512,1024)` |
+| **Gamma Segment Counts** | `0xF4015494` | `9 x u32` log2 knot counts | `0xC3785F94` (`0x344F94`) | Live stock `(2,2,4,3,4,4,3,4,3)`, starts `(0,8,16,32,64,128,256,512,1024)` |
 | **3x3 Color Matrix (Main/Still)** | `0xF401550C` | 3 ctrl regs at `+0x00..+08`, `9 x s16` Q10 as `u32` at `+0x0C..+2C` | `0xC35795F4` (`0x1385F4`) | May hold sensor/WB matrix; compose `look x stock` |
 | **3x3 Color Matrix (Live View)** | `0xF401C308..+1C` | Packed 13-bit signed 3x3 matrix | `0xC3578388` (`0x137388`) | 2 regs per row: `(c0<<16)\|c1`, `(c2<<16)` |
 | **3D LUT Status / Write Enable** | `0xF4015D00..28` / `0xF4015D40` | Write `1` to `0xF4015D40` before bank writes, `0` after | `0xC34A2DF8` (`0x061DF8`) | Always clear WEN=0 on exit |

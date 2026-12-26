@@ -107,9 +107,9 @@ class BlookPipeline:
             rm, gm, bm = rl, gl, bl
 
         if self.use_gamma:
-            rg = ctb.eval_piecewise_gamma(rm, self.knots, self.gamma_out)
-            gg = ctb.eval_piecewise_gamma(gm, self.knots, self.gamma_out)
-            bg = ctb.eval_piecewise_gamma(bm, self.knots, self.gamma_out)
+            rg = ctb.eval_remapped_gamma(ctb.srgb_encode(rm), self.gamma_out)
+            gg = ctb.eval_remapped_gamma(ctb.srgb_encode(gm), self.gamma_out)
+            bg = ctb.eval_remapped_gamma(ctb.srgb_encode(bm), self.gamma_out)
         else:
             rg, gg, bg = ctb.srgb_encode(rm), ctb.srgb_encode(gm), ctb.srgb_encode(bm)
 

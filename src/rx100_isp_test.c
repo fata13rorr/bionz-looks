@@ -705,6 +705,9 @@ static int do_hud(uint32_t pa) {
     uint32_t active_g0 = 0, active_m0 = 0;
 
     uint32_t prev_del = 0, prev_5way = 0, prev_play = 0, prev_s1 = 0, prev_menu = 0;
+    uint32_t del_hold_ticks = 0;
+    int del_hold_fired = 0;
+    uint32_t stock_pill_ticks = 0;
     uint32_t idle_ticks = 0;
     uint32_t tick = 0;
     int pill_drawn = 0;
@@ -762,28 +765,64 @@ static int do_hud(uint32_t pa) {
             if (pill_drawn) pill_drawn = 0;
         }
 
-        /* Toggle Film Picker Menu on ?/Trash rising edge in Live View */
-        if (is_liveview && !in_playback && del && !prev_del) {
-            if (!menu_open) {
-                menu_open = 1;
-                idle_ticks = 0;
-                cursor = active_idx;
-                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 1u);
-                osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
-                tiny_puts_fd(log, "menu open\n");
+        /*
+         * ?/Trash button in Live View:
+         *   - When menu is OPEN: any press closes the menu.
+         *   - When menu is CLOSED:
+         *       * Short tap (<360ms): QUICK SHIFT to next film look + update top HUD pill!
+         *       * Hold (>=360ms):     Open full 13-look BIONZ LOOKS Film Picker Menu!
+         */
+        if (is_liveview && !in_playback) {
+            if (menu_open) {
+                if (del && !prev_del) {
+                    menu_open = 0;
+                    osd_clear_menu(&osd);
+                    rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
+                    if (active_idx > 0) {
+                        osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
+                        pill_drawn = 1;
+                    } else {
+                        osd_clear_pill(&osd);
+                        pill_drawn = 0;
+                    }
+                    del_hold_fired = 1; /* ignore release */
+                    tiny_puts_fd(log, "menu close\n");
+                }
             } else {
-                menu_open = 0;
-                osd_clear_menu(&osd);
-                rx100_input_set_inhibit(&inp, KSLOT_5WAY, 0u);
-                if (active_idx > 0) {
+                if (del) {
+                    if (!prev_del) {
+                        del_hold_ticks = 0;
+                        del_hold_fired = 0;
+                    } else {
+                        del_hold_ticks++;
+                        if (!del_hold_fired && del_hold_ticks >= 9u) {
+                            /* 360ms hold -> open full Film Picker Menu */
+                            del_hold_fired = 1;
+                            menu_open = 1;
+                            idle_ticks = 0;
+                            cursor = active_idx;
+                            rx100_input_set_inhibit(&inp, KSLOT_5WAY, 1u);
+                            osd_draw_menu(&osd, HUD_LOOK_NAMES, HUD_LOOK_COUNT, cursor, active_idx);
+                            tiny_puts_fd(log, "menu open (hold ?)\n");
+                        }
+                    }
+                } else if (prev_del && !del_hold_fired) {
+                    /* Short tap released -> instant QUICK SHIFT to next look! */
+                    int next_idx = (active_idx + 1) % HUD_LOOK_COUNT;
+                    if (hud_apply_index(log, pa, next_idx, &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                        active_idx = next_idx;
+                    }
                     osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
                     pill_drawn = 1;
-                } else {
-                    osd_clear_pill(&osd);
-                    pill_drawn = 0;
+                    stock_pill_ticks = (active_idx == 0) ? 50u : 0u; /* hide STOCK SONY badge after 2s */
+                    tiny_puts_fd(log, "quick shift -> ");
+                    tiny_puts_fd(log, HUD_LOOK_NAMES[active_idx]);
+                    tiny_puts_fd(log, "\n");
                 }
-                tiny_puts_fd(log, "menu close\n");
             }
+        } else {
+            del_hold_ticks = 0;
+            del_hold_fired = 0;
         }
 
         if (menu_open) {
@@ -840,12 +879,22 @@ static int do_hud(uint32_t pa) {
             }
         } else {
             /* Keep compact top-center pill visible without flicker */
-            if (is_liveview && !in_playback && active_idx > 0) {
-                if (!pill_drawn) {
-                    osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
-                    pill_drawn = 1;
-                } else if ((tick % 4u) == 0u) {
-                    osd_refresh_pill_if_dirty(&osd);
+            if (is_liveview && !in_playback) {
+                if (active_idx > 0) {
+                    if (!pill_drawn) {
+                        osd_draw_pill(&osd, HUD_LOOK_NAMES[active_idx]);
+                        pill_drawn = 1;
+                    } else if ((tick % 4u) == 0u) {
+                        osd_refresh_pill_if_dirty(&osd);
+                    }
+                } else if (stock_pill_ticks > 0u) {
+                    stock_pill_ticks--;
+                    if (stock_pill_ticks == 0u) {
+                        osd_clear_pill(&osd);
+                        pill_drawn = 0;
+                    } else if ((tick % 4u) == 0u) {
+                        osd_refresh_pill_if_dirty(&osd);
+                    }
                 }
             }
             /* Self-heal ISP SRAM if camera woke from sleep or returned from Playback */

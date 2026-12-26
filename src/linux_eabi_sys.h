@@ -1,0 +1,140 @@
+#ifndef LINUX_EABI_SYS_H
+#define LINUX_EABI_SYS_H
+
+/*
+ * Zero-libc ARM Linux EABI (2.6.29 compatible) raw syscall wrappers.
+ * Avoids any dependency on glibc vs libsonyc.so symbol versions.
+ */
+
+#include <stdint.h>
+
+#define SYS_O_RDONLY 0
+#define SYS_O_WRONLY 1
+#define SYS_O_RDWR   2
+#define SYS_O_CREAT  0100
+#define SYS_O_TRUNC  01000
+#define SYS_O_APPEND 02000
+#define SYS_O_SYNC   04010000
+
+#define SYS_PROT_READ  1
+#define SYS_PROT_WRITE 2
+#define SYS_MAP_SHARED 1
+#define SYS_MAP_FAILED ((void *)-1)
+
+#if defined(__arm__)
+
+static inline long sys_call1(long nr, long a0) {
+    register long r7 __asm__("r7") = nr;
+    register long r0 __asm__("r0") = a0;
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r7) : "memory");
+    return r0;
+}
+
+static inline long sys_call2(long nr, long a0, long a1) {
+    register long r7 __asm__("r7") = nr;
+    register long r0 __asm__("r0") = a0;
+    register long r1 __asm__("r1") = a1;
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r7), "r"(r1) : "memory");
+    return r0;
+}
+
+static inline long sys_call3(long nr, long a0, long a1, long a2) {
+    register long r7 __asm__("r7") = nr;
+    register long r0 __asm__("r0") = a0;
+    register long r1 __asm__("r1") = a1;
+    register long r2 __asm__("r2") = a2;
+    __asm__ volatile("svc #0" : "+r"(r0) : "r"(r7), "r"(r1), "r"(r2) : "memory");
+    return r0;
+}
+
+static inline long sys_call6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long r7 __asm__("r7") = nr;
+    register long r0 __asm__("r0") = a0;
+    register long r1 __asm__("r1") = a1;
+    register long r2 __asm__("r2") = a2;
+    register long r3 __asm__("r3") = a3;
+    register long r4 __asm__("r4") = a4;
+    register long r5 __asm__("r5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(r0)
+                     : "r"(r7), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5)
+                     : "memory");
+    return r0;
+}
+
+static inline long sys_read(int fd, void *buf, uint32_t len) {
+    return sys_call3(3, fd, (long)buf, (long)len);
+}
+
+static inline long sys_write(int fd, const void *buf, uint32_t len) {
+    return sys_call3(4, fd, (long)buf, (long)len);
+}
+
+static inline long sys_open(const char *path, int flags, int mode) {
+    return sys_call3(5, (long)path, flags, mode);
+}
+
+static inline long sys_close(int fd) {
+    return sys_call1(6, fd);
+}
+
+static inline void *sys_mmap2(void *addr, uint32_t len, int prot, int flags, int fd, uint32_t pgoff) {
+    long r = sys_call6(192, (long)addr, (long)len, prot, flags, fd, (long)pgoff);
+    if ((unsigned long)r > (unsigned long)-4096L) {
+        return SYS_MAP_FAILED;
+    }
+    return (void *)r;
+}
+
+static inline long sys_munmap(void *addr, uint32_t len) {
+    return sys_call2(91, (long)addr, (long)len);
+}
+
+static inline void sys_cacheflush(void *start, void *end) {
+    (void)sys_call3(0x0f0002L, (long)start, (long)end, 0);
+}
+
+static inline void sys_exit_group(int code) {
+    sys_call1(248, code);
+    for (;;) {}
+}
+
+#else
+/* Host fallback stubs so headers stay syntax-checkable on x86_64/arm64 hosts */
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+static inline long sys_read(int fd, void *buf, uint32_t len) { return read(fd, buf, len); }
+static inline long sys_write(int fd, const void *buf, uint32_t len) { return write(fd, buf, len); }
+static inline long sys_open(const char *path, int flags, int mode) { return open(path, flags, mode); }
+static inline long sys_close(int fd) { return close(fd); }
+static inline void *sys_mmap2(void *a, uint32_t l, int p, int f, int fd, uint32_t pg) {
+    return mmap(a, l, p, f, fd, (off_t)pg << 12);
+}
+static inline long sys_munmap(void *a, uint32_t l) { return munmap(a, l); }
+static inline void sys_cacheflush(void *s, void *e) { (void)s; (void)e; }
+static inline void sys_exit_group(int code) { _exit(code); }
+#endif
+
+static inline uint32_t tiny_strlen(const char *s) {
+    uint32_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static inline void tiny_puts_fd(int fd, const char *s) {
+    (void)sys_write(fd, s, tiny_strlen(s));
+}
+
+static inline void tiny_puthex_fd(int fd, uint32_t v) {
+    static const char hex[] = "0123456789abcdef";
+    char buf[10];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = 0; i < 8; i++) {
+        buf[2 + i] = hex[(v >> (28 - i * 4)) & 0xFu];
+    }
+    (void)sys_write(fd, buf, 10);
+}
+
+#endif /* LINUX_EABI_SYS_H */

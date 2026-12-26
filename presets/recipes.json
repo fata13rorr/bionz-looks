@@ -1,0 +1,56 @@
+[
+  {
+    "filename": "00_test_invert.blook",
+    "name": "ISP Invert Test",
+    "creative_style_slot": null,
+    "gamma": { "mode": "invert" }
+  },
+  {
+    "filename": "01_classic_chrome.blook",
+    "name": "Classic Chrome",
+    "creative_style_slot": 8,
+    "gamma": { "contrast": 1.18, "lift": 0.015, "highlight_rolloff": 0.06, "power": 1.03 },
+    "matrix_q10": [940, 82, 2, -26, 980, 70, 12, 66, 946],
+    "lut3d_tune": { "cr_gain": 0.84, "cb_gain": 0.88, "shadow_cb": 3, "shadow_cr": -2, "highlight_cb": -2, "highlight_cr": 2 }
+  },
+  {
+    "filename": "02_classic_neg.blook",
+    "name": "Classic Neg",
+    "creative_style_slot": 10,
+    "gamma": { "contrast": 1.24, "lift": 0.02, "highlight_rolloff": 0.08, "power": 1.02 },
+    "matrix_q10": [1085, -35, -26, -32, 995, 61, 18, 86, 920],
+    "lut3d_tune": { "cr_gain": 0.94, "cb_gain": 0.86, "shadow_cb": 5, "shadow_cr": -4, "highlight_cb": -4, "highlight_cr": 5 }
+  },
+  {
+    "filename": "03_portra_400.blook",
+    "name": "Portra 400",
+    "creative_style_slot": 6,
+    "gamma": { "contrast": 1.06, "lift": 0.025, "highlight_rolloff": 0.09, "power": 0.96 },
+    "matrix_q10": [1045, 25, -46, 10, 1004, 10, -24, 52, 996],
+    "lut3d_tune": { "cr_gain": 0.92, "cb_gain": 0.90, "shadow_cb": -1, "shadow_cr": 2, "highlight_cb": -4, "highlight_cr": 4 }
+  },
+  {
+    "filename": "04_velvia.blook",
+    "name": "Velvia 50",
+    "creative_style_slot": 1,
+    "gamma": { "contrast": 1.22, "lift": 0.0, "highlight_rolloff": 0.03, "power": 1.04 },
+    "matrix_q10": [1160, -96, -40, -64, 1140, -52, -32, -76, 1132],
+    "lut3d_tune": { "cr_gain": 1.15, "cb_gain": 1.12, "shadow_cb": 2, "shadow_cr": 1, "highlight_cb": 0, "highlight_cr": 2 }
+  },
+  {
+    "filename": "05_eterna.blook",
+    "name": "Eterna Cinema",
+    "creative_style_slot": 2,
+    "gamma": { "contrast": 0.88, "lift": 0.04, "highlight_rolloff": 0.12, "power": 0.95 },
+    "matrix_q10": [920, 74, 30, 20, 960, 44, 18, 68, 938],
+    "lut3d_tune": { "cr_gain": 0.78, "cb_gain": 0.82, "shadow_cb": 2, "shadow_cr": -2, "highlight_cb": -2, "highlight_cr": 1 }
+  },
+  {
+    "filename": "06_acros_bw.blook",
+    "name": "Acros B&W",
+    "creative_style_slot": 11,
+    "gamma": { "contrast": 1.26, "lift": 0.01, "highlight_rolloff": 0.07, "power": 1.05 },
+    "matrix_q10": [306, 601, 117, 306, 601, 117, 306, 601, 117],
+    "lut3d_tune": { "cr_gain": 0.0, "cb_gain": 0.0, "shadow_cb": 0, "shadow_cr": 0, "highlight_cb": 0, "highlight_cr": 0 }
+  }
+]

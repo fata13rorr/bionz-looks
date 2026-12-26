@@ -1,0 +1,20 @@
+# Never commit proprietary Sony firmware files or dumps
+*.exe
+*.dmg
+*.dat
+*.fdat
+*.img
+*.bin
+unpacked/
+dumps/
+fwtool/
+.venv/
+
+# Build artifacts
+build/
+*.o
+*.so
+rx100_isp_test
+__pycache__/
+*.pyc
+.DS_Store

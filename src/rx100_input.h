@@ -217,8 +217,13 @@ static inline uint32_t pm_va_to_pa(int pm_fd, uint32_t va) {
 
 /*
  * Map a single 4KB page of im.elf's RAM at the EXACT same ARMv6 VIPT L1 cache color
- * ((our_va & 0x3000) == (im_va & 0x3000)) so reads & writes share the exact same L1 set!
+ * ((our_va & 0x3000) == (im_va & 0x3000)) by reserving an unused 32KB VA window first,
+ * with automatic fallback to normal MAP_SHARED if the kernel enforces SHMLBA alignment.
  */
+#define SYS_MAP_PRIVATE   0x02
+#define SYS_MAP_FIXED     0x10
+#define SYS_MAP_ANONYMOUS 0x20
+
 static inline void *map_vipt_page(struct rx100_input_ctx *ctx, uint32_t im_va, uint32_t pa) {
     uint32_t pa_pg = pa & ~0xfffu;
     uint32_t want_color = im_va & 0x3000u;
@@ -230,22 +235,20 @@ static inline void *map_vipt_page(struct rx100_input_ctx *ctx, uint32_t im_va, u
     }
     if (ctx->page_count >= MAX_CACHED_PAGES) return 0;
 
-    void *rejects[8];
-    int nrej = 0;
-    void *match = 0;
-
-    for (int tries = 0; tries < 8; tries++) {
-        void *p = sys_mmap2(0, 4096u, SYS_PROT_READ | SYS_PROT_WRITE,
-                            SYS_MAP_SHARED, ctx->mem_fd, pa_pg >> 12);
-        if (p == SYS_MAP_FAILED) break;
-        if ((((uint32_t)(uintptr_t)p) & 0x3000u) == want_color) {
-            match = p;
-            break;
-        }
-        rejects[nrej++] = p;
+    void *match = SYS_MAP_FAILED;
+    void *hole = sys_mmap2(0, 0x8000u, 0, SYS_MAP_PRIVATE | SYS_MAP_ANONYMOUS, -1, 0u);
+    if (hole != SYS_MAP_FAILED) {
+        uintptr_t base = ((uintptr_t)hole + 0x3FFFu) & ~(uintptr_t)0x3FFFu;
+        uintptr_t target = base | want_color;
+        (void)sys_munmap(hole, 0x8000u);
+        match = sys_mmap2((void *)target, 4096u, SYS_PROT_READ | SYS_PROT_WRITE,
+                          SYS_MAP_SHARED | SYS_MAP_FIXED, ctx->mem_fd, pa_pg >> 12);
     }
-    for (int i = 0; i < nrej; i++) sys_munmap(rejects[i], 4096u);
-    if (!match) return 0;
+    if (match == SYS_MAP_FAILED) {
+        match = sys_mmap2(0, 4096u, SYS_PROT_READ | SYS_PROT_WRITE,
+                          SYS_MAP_SHARED, ctx->mem_fd, pa_pg >> 12);
+    }
+    if (match == SYS_MAP_FAILED) return 0;
 
     ctx->pages[ctx->page_count].pa_pg = pa_pg;
     ctx->pages[ctx->page_count].color = want_color;

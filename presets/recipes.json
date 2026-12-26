@@ -26,37 +26,87 @@
     "lut3d_tune": { "cr_gain": 1.0, "cb_gain": 1.0, "shadow_cb": 24, "shadow_cr": -24, "highlight_cb": -24, "highlight_cr": 24 }
   },
   {
-    "name": "Velvia 50",
+    "name": "Fuji Velvia 50",
     "creative_style_slot": 2,
+    "precompose_stock_standard": true,
     "gamma": { "contrast": 1.22, "lift": 0.0, "highlight_rolloff": 0.03, "power": 1.04 },
-    "matrix_q10": [1160, -96, -40, -64, 1140, -52, -32, -76, 1132],
-    "lut3d_tune": { "cr_gain": 1.12, "cb_gain": 1.10, "shadow_cb": 2, "shadow_cr": 1, "highlight_cb": 0, "highlight_cr": 2 }
+    "matrix_q10": [1190, -110, -56, -74, 1170, -72, -38, -96, 1158]
   },
   {
-    "name": "Portra 400",
+    "name": "Fuji Provia 100F",
+    "creative_style_slot": 3,
+    "precompose_stock_standard": true,
+    "gamma": { "contrast": 1.09, "lift": 0.006, "highlight_rolloff": 0.04, "power": 1.01 },
+    "matrix_q10": [1055, -25, -6, -18, 1048, -6, -12, -24, 1060]
+  },
+  {
+    "name": "Fuji Pro 400H",
+    "creative_style_slot": 4,
+    "precompose_stock_standard": true,
+    "gamma": { "contrast": 1.02, "lift": 0.028, "highlight_rolloff": 0.095, "power": 0.94 },
+    "matrix_q10": [975, 48, 1, -18, 1018, 42, -8, 82, 976]
+  },
+  {
+    "name": "CineStill 800T",
+    "creative_style_slot": 5,
+    "precompose_stock_standard": true,
+    "gamma": { "contrast": 1.22, "lift": 0.022, "highlight_rolloff": 0.075, "power": 1.03 },
+    "matrix_q10": [1090, -72, -33, -42, 1030, 32, -24, 62, 1048]
+  },
+  {
+    "name": "Kodak Gold 200",
+    "creative_style_slot": 6,
+    "precompose_stock_standard": true,
+    "gamma": { "contrast": 1.12, "lift": 0.020, "highlight_rolloff": 0.075, "power": 0.98 },
+    "matrix_q10": [1105, 18, -58, 10, 1032, -16, -34, 48, 938]
+  },
+  {
+    "name": "Kodak Portra 400",
     "creative_style_slot": 7,
-    "gamma": { "contrast": 1.06, "lift": 0.025, "highlight_rolloff": 0.09, "power": 0.96 },
-    "matrix_q10": [1045, 25, -46, 10, 1004, 10, -24, 52, 996],
-    "lut3d_tune": { "cr_gain": 0.92, "cb_gain": 0.90, "shadow_cb": -1, "shadow_cr": 2, "highlight_cb": -4, "highlight_cr": 4 }
+    "precompose_stock_standard": true,
+    "gamma": { "contrast": 1.07, "lift": 0.024, "highlight_rolloff": 0.090, "power": 0.96 },
+    "matrix_q10": [1062, 34, -58, 12, 1006, 12, -26, 60, 956]
   },
   {
-    "name": "Classic Chrome",
+    "name": "Fuji Classic Chrome",
     "creative_style_slot": 8,
-    "gamma": { "contrast": 1.18, "lift": 0.015, "highlight_rolloff": 0.06, "power": 1.03 },
-    "matrix_q10": [940, 82, 2, -26, 980, 70, 12, 66, 946],
-    "lut3d_tune": { "cr_gain": 0.84, "cb_gain": 0.88, "shadow_cb": 3, "shadow_cr": -2, "highlight_cb": -2, "highlight_cr": 2 }
+    "precompose_stock_standard": true,
+    "gamma": { "contrast": 1.20, "lift": 0.028, "highlight_rolloff": 0.080, "power": 1.03 },
+    "matrix_q10": [885, 125, 14, -36, 952, 108, 16, 112, 896]
   },
   {
-    "name": "Classic Neg",
+    "name": "Fuji Classic Cuban Neg",
     "creative_style_slot": 9,
-    "gamma": { "contrast": 1.24, "lift": 0.02, "highlight_rolloff": 0.08, "power": 1.02 },
-    "matrix_q10": [1085, -35, -26, -32, 995, 61, 18, 86, 920],
-    "lut3d_tune": { "cr_gain": 0.94, "cb_gain": 0.86, "shadow_cb": 5, "shadow_cr": -4, "highlight_cb": -4, "highlight_cr": 5 }
+    "precompose_stock_standard": true,
+    "gamma": { "contrast": 1.24, "lift": 0.030, "highlight_rolloff": 0.100, "power": 1.02 },
+    "matrix_q10": [1095, -8, -22, -18, 995, 38, 12, 82, 846]
   },
   {
-    "name": "Acros B&W",
+    "name": "Fuji Eterna Cinema",
+    "creative_style_slot": 10,
+    "precompose_stock_standard": true,
+    "gamma": { "contrast": 0.94, "lift": 0.034, "highlight_rolloff": 0.115, "power": 1.01 },
+    "matrix_q10": [835, 138, 51, 32, 922, 70, 48, 134, 842]
+  },
+  {
+    "name": "Kodachrome 64",
+    "creative_style_slot": 11,
+    "precompose_stock_standard": true,
+    "gamma": { "contrast": 1.22, "lift": 0.008, "highlight_rolloff": 0.055, "power": 1.04 },
+    "matrix_q10": [1175, -55, -78, -28, 1068, -26, -42, 30, 990]
+  },
+  {
+    "name": "Fuji Acros 100 B&W",
     "creative_style_slot": 12,
-    "gamma": { "contrast": 1.26, "lift": 0.01, "highlight_rolloff": 0.07, "power": 1.05 },
-    "matrix_q10": [306, 601, 117, 306, 601, 117, 306, 601, 117]
+    "precompose_stock_standard": true,
+    "gamma": { "contrast": 1.28, "lift": 0.012, "highlight_rolloff": 0.070, "power": 1.05 },
+    "matrix_q10": [532, 430, 62, 532, 430, 62, 532, 430, 62]
+  },
+  {
+    "name": "Ilford HP5 Warm B&W",
+    "creative_style_slot": 13,
+    "precompose_stock_standard": true,
+    "gamma": { "contrast": 1.12, "lift": 0.032, "highlight_rolloff": 0.085, "power": 0.99 },
+    "matrix_q10": [376, 560, 134, 362, 539, 129, 336, 500, 120]
   }
 ]

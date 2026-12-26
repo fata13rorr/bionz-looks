@@ -52,6 +52,19 @@ static inline long sys_call3(long nr, long a0, long a1, long a2) {
     return r0;
 }
 
+static inline long sys_call4(long nr, long a0, long a1, long a2, long a3) {
+    register long r7 __asm__("r7") = nr;
+    register long r0 __asm__("r0") = a0;
+    register long r1 __asm__("r1") = a1;
+    register long r2 __asm__("r2") = a2;
+    register long r3 __asm__("r3") = a3;
+    __asm__ volatile("svc #0"
+                     : "+r"(r0)
+                     : "r"(r7), "r"(r1), "r"(r2), "r"(r3)
+                     : "memory");
+    return r0;
+}
+
 static inline long sys_call6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     register long r7 __asm__("r7") = nr;
     register long r0 __asm__("r0") = a0;
@@ -74,10 +87,19 @@ static inline long sys_call0(long nr) {
     return r0;
 }
 
-/* ARM EABI: fork=2, getpid=20, setsid=66 */
+/* ARM EABI: fork=2, execve=11, getpid=20, kill=37, pipe=42, dup2=63, setsid=66, wait4=114 */
 static inline long sys_fork(void)   { return sys_call0(2); }
 static inline long sys_getpid(void) { return sys_call0(20); }
 static inline long sys_setsid(void) { return sys_call0(66); }
+static inline long sys_kill(int pid, int sig) { return sys_call2(37, pid, sig); }
+static inline long sys_pipe(int pfd[2]) { return sys_call1(42, (long)pfd); }
+static inline long sys_dup2(int oldfd, int newfd) { return sys_call2(63, oldfd, newfd); }
+static inline long sys_execve(const char *path, char *const argv[], char *const envp[]) {
+    return sys_call3(11, (long)path, (long)argv, (long)envp);
+}
+static inline long sys_wait4(int pid, int *status, int options, void *rusage) {
+    return sys_call4(114, pid, (long)status, options, (long)rusage);
+}
 
 static inline long sys_read(int fd, void *buf, uint32_t len) {
     return sys_call3(3, fd, (long)buf, (long)len);
@@ -142,11 +164,22 @@ static inline void sys_exit_group(int code) {
 #else
 /* Host fallback stubs so headers stay syntax-checkable on x86_64/arm64 hosts */
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 static inline long sys_fork(void)   { return fork(); }
 static inline long sys_getpid(void) { return getpid(); }
 static inline long sys_setsid(void) { return setsid(); }
+static inline long sys_kill(int pid, int sig) { return kill(pid, sig); }
+static inline long sys_pipe(int pfd[2]) { return pipe(pfd); }
+static inline long sys_dup2(int oldfd, int newfd) { return dup2(oldfd, newfd); }
+static inline long sys_execve(const char *p, char *const argv[], char *const envp[]) {
+    return execve(p, argv, envp);
+}
+static inline long sys_wait4(int pid, int *st, int opt, void *ru) {
+    (void)ru; return waitpid(pid, st, opt);
+}
 static inline long sys_read(int fd, void *buf, uint32_t len) { return read(fd, buf, len); }
 static inline long sys_write(int fd, const void *buf, uint32_t len) { return write(fd, buf, len); }
 static inline long sys_open(const char *path, int flags, int mode) { return open(path, flags, mode); }

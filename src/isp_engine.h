@@ -501,14 +501,16 @@ static inline void isp_write_lut(const struct isp_mmio *m, const uint32_t *lut,
     volatile uint32_t *wen = (volatile uint32_t *)m->wen.ptr;
 
     if (enable_block) {
-        /* Exact hardware enable sequence from 0xC34A2D8C / 0xC36F5D60 */
+        /* Preserve Sony's live control values when already enabled (live RX100M2: 1, 0x20, 0x20, 1) */
         if (m->lut_clk.ptr) *(volatile uint32_t *)m->lut_clk.ptr = 4u;
         armv6_dsb();
-        lc[0]  = 1u;    /* 0xF4015D00: 3D LUT master enable */
-        lc[12] = 0x20u; /* 0xF4015D30: 100% strength/gain (32) */
-        lc[13] = 0u;    /* 0xF4015D34: mode */
-        lc[14] = 0u;    /* 0xF4015D38: bypass off */
-        armv6_dsb();
+        if (lc[0] == 0u) {
+            lc[0]  = 1u;    /* 0xF4015D00: 3D LUT master enable */
+            lc[12] = 0x20u; /* 0xF4015D30: 100% strength/gain */
+            lc[13] = 0x20u; /* 0xF4015D34: secondary gain (live stock = 0x20) */
+            lc[14] = 1u;    /* 0xF4015D38: active flag (live stock = 1) */
+            armv6_dsb();
+        }
     }
 
     *wen = 1u;

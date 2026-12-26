@@ -19,7 +19,10 @@
 #include "isp_engine.h"
 
 #define STOCK_SNAP_PATH   "/tmp/rx100_stock_isp.bin"
+#define STOCK_STD_PATH    "/tmp/rx100_stock_std.bin"
 #define DETACHED_LOG_PATH "/tmp/rx100_detached.log"
+#define WATCH_LOG_PATH    "/tmp/bionz_watch.log"
+#define WATCH_PID_PATH    "/tmp/bionz_watch.pid"
 #define MAX_DETACHED_S    3600u
 
 static const char *const BLOCK_NAMES[ISP_BLK_COUNT] = {
@@ -247,9 +250,17 @@ static int do_apply(const char *path, uint32_t pa) {
     return apply_look(1, pa, &blk, &snap, &rb);
 }
 
+static int load_best_stock_snap(struct isp_snapshot *snap) {
+    if (load_snapshot_file(STOCK_STD_PATH, snap) == 0) return 0;
+    if (load_snapshot_file(STOCK_SNAP_PATH, snap) == 0) return 0;
+    snap->magic = 0;
+    snap->valid = 0;
+    return -1;
+}
+
 static int do_restore(uint32_t pa) {
     struct isp_snapshot snap;
-    const struct isp_snapshot *sp = (load_snapshot_file(STOCK_SNAP_PATH, &snap) == 0) ? &snap : 0;
+    const struct isp_snapshot *sp = (load_best_stock_snap(&snap) == 0) ? &snap : 0;
     int rc = isp_restore_stock(pa, sp);
     if (rc != ISP_OK) {
         put_result(2, "ERROR: restore", rc);
@@ -367,6 +378,301 @@ static int do_detached(const char *path, uint32_t delay, uint32_t duration, uint
     return code;
 }
 
+/*
+ * Map Sony Backup ID 0x01070175 (COLOR_MODE_TYPE) raw byte to WrapperCreativeStyle slot 1..13.
+ * Verified against wrapperCreativeStyle.so (getCreativeStyle @ 0x11bc..0x123a) and live RX100M2.
+ */
+static int color_mode_to_slot(int raw) {
+    switch (raw) {
+    case 0x01: return 1;  /* Standard (stock Sony) */
+    case 0x02: return 2;  /* Vivid */
+    case 0x03: return 3;  /* Neutral */
+    case 0x07: return 4;  /* Clear */
+    case 0x08: return 5;  /* Deep */
+    case 0x09: return 6;  /* Light */
+    case 0x04: return 7;  /* Portrait */
+    case 0x05: return 8;  /* Landscape */
+    case 0x0a: return 9;  /* Sunset */
+    case 0x0b: return 10; /* Night Scene */
+    case 0x0c: return 11; /* Autumn Leaves */
+    case 0x06: return 12; /* Black & White */
+    case 0x0e: return 13; /* Sepia */
+    default:   return -1;
+    }
+}
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Invoke `/usr/bin/bk.elf r 01070175` via pipe+fork+execve and parse the hex byte after "data:". */
+static int read_creative_style_raw(int close_extra_fd) {
+    int pfd[2];
+    if (sys_pipe(pfd) != 0) return -1;
+    long pid = sys_fork();
+    if (pid < 0) {
+        sys_close(pfd[0]);
+        sys_close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        if (close_extra_fd >= 0 && close_extra_fd != pfd[1]) sys_close(close_extra_fd);
+        if (pfd[0] != 1 && pfd[0] != 2) sys_close(pfd[0]);
+        if (pfd[1] != 1) (void)sys_dup2(pfd[1], 1);
+        if (pfd[1] != 2) (void)sys_dup2(pfd[1], 2);
+        if (pfd[1] != 1 && pfd[1] != 2) sys_close(pfd[1]);
+        char *argv[] = { (char *)"/usr/bin/bk.elf", (char *)"r", (char *)"01070175", 0 };
+        char *envp[] = {
+            (char *)"PATH=/bin:/usr/bin:/sbin:/usr/sbin",
+            (char *)"LD_LIBRARY_PATH=/lib:/usr/lib",
+            0
+        };
+        (void)sys_execve("/usr/bin/bk.elf", argv, envp);
+        sys_exit_group(127);
+    }
+    sys_close(pfd[1]);
+    char buf[128];
+    uint32_t got = 0;
+    while (got + 1u < sizeof(buf)) {
+        long n = sys_read(pfd[0], buf + got, (uint32_t)(sizeof(buf) - 1u - got));
+        if (n <= 0) break;
+        got += (uint32_t)n;
+    }
+    buf[got] = '\0';
+    sys_close(pfd[0]);
+    int status = 0;
+    (void)sys_wait4((int)pid, &status, 0, 0);
+
+    /* Find "data:" then two hex digits */
+    for (uint32_t i = 0; i + 5u < got; i++) {
+        if (buf[i] == 'd' && buf[i + 1] == 'a' && buf[i + 2] == 't' &&
+            buf[i + 3] == 'a' && buf[i + 4] == ':') {
+            uint32_t j = i + 5u;
+            while (j < got && (buf[j] == ' ' || buf[j] == '\r' || buf[j] == '\n' || buf[j] == '\t')) j++;
+            if (j + 1u < got) {
+                int hi = hex_nibble(buf[j]);
+                int lo = hex_nibble(buf[j + 1u]);
+                if (hi >= 0 && lo >= 0) return (hi << 4) | lo;
+            }
+            break;
+        }
+    }
+    return -1;
+}
+
+static void format_slot_path(const char *dir, int slot, char out[64]) {
+    int i = 0;
+    while (dir[i] && i < 40) { out[i] = dir[i]; i++; }
+    const char *mid = "/slot_";
+    for (int k = 0; mid[k]; k++) out[i++] = mid[k];
+    out[i++] = (char)('0' + (slot / 10));
+    out[i++] = (char)('0' + (slot % 10));
+    const char *suf = ".blook";
+    for (int k = 0; suf[k]; k++) out[i++] = suf[k];
+    out[i] = '\0';
+}
+
+/* Prefer SD card (/mnt/LOOKS) over internal fallback (/tmp/LOOKS) */
+static int load_slot_blook(int slot, struct blook_v2 *blk, const char **out_dir) {
+    char path[64];
+    format_slot_path("/mnt/LOOKS", slot, path);
+    if (load_blook_file(path, blk) == 0) { *out_dir = "/mnt"; return 0; }
+    format_slot_path("/tmp/LOOKS", slot, path);
+    if (load_blook_file(path, blk) == 0) { *out_dir = "/tmp"; return 0; }
+    return -1;
+}
+
+/* Read two live sentinel words (gamma[0] and main_matrix[0]) to detect wake/playback SRAM reset */
+static int read_isp_sentinels(uint32_t *out_g0, uint32_t *out_m0) {
+    int fd = (int)sys_open("/dev/mem", SYS_O_RDONLY | SYS_O_SYNC, 0);
+    if (fd < 0) return -1;
+    struct devmem_region rg, rm;
+    int ok = 0;
+    if (devmem_open_region(fd, CXD4132_GAMMA_PA, 4u, 0, &rg) == 0) {
+        if (devmem_open_region(fd, CXD4132_MAT_MAIN_PA, 4u, 0, &rm) == 0) {
+            *out_g0 = (*(const volatile uint32_t *)rg.ptr) & 0x3FFu;
+            *out_m0 = (*(const volatile uint32_t *)rm.ptr) & 0x1FFFu;
+            ok = 1;
+            devmem_close_region(&rm);
+        }
+        devmem_close_region(&rg);
+    }
+    sys_close(fd);
+    return ok ? 0 : -1;
+}
+
+static void kill_existing_watch(void) {
+    int fd = (int)sys_open(WATCH_PID_PATH, SYS_O_RDONLY, 0);
+    if (fd < 0) return;
+    char buf[24];
+    long n = sys_read(fd, buf, sizeof(buf) - 1u);
+    sys_close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = '\0';
+    uint32_t pid = 0;
+    if (parse_uint(buf, 10u, &pid) == 0 && pid > 1u && pid != (uint32_t)sys_getpid()) {
+        (void)sys_kill((int)pid, 15);
+        sys_sleep_ms(150u);
+    }
+}
+
+static void write_watch_pid(uint32_t pid) {
+    int fd = (int)sys_open(WATCH_PID_PATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, 0644);
+    if (fd < 0) return;
+    tiny_putdec_fd(fd, pid);
+    tiny_puts_fd(fd, "\n");
+    sys_close(fd);
+}
+
+static int do_stop(uint32_t pa) {
+    kill_existing_watch();
+    write_watch_pid(0u);
+    return do_restore(pa);
+}
+
+static int do_watch(uint32_t pa) {
+    int states[ISP_BLK_COUNT];
+    int code = do_probe_ddr(1, pa, states);
+    if (code != 0) return code;
+
+    kill_existing_watch();
+
+    int log = (int)sys_open(WATCH_LOG_PATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, 0644);
+    if (log < 0) {
+        tiny_puts_fd(2, "ERROR: cannot create " WATCH_LOG_PATH "\n");
+        return 1;
+    }
+    sys_close(log);
+
+    long pid = sys_fork();
+    if (pid < 0) {
+        tiny_puts_fd(2, "ERROR: fork failed\n");
+        return 1;
+    }
+    if (pid > 0) {
+        tiny_puts_fd(1, "Started Creative Style watcher PID ");
+        tiny_putdec_fd(1, (uint32_t)pid);
+        tiny_puts_fd(1, "; log: " WATCH_LOG_PATH "\n");
+        return 0;
+    }
+
+    (void)sys_setsid();
+    uint32_t mypid = (uint32_t)sys_getpid();
+    write_watch_pid(mypid);
+    int devnull = (int)sys_open("/dev/null", SYS_O_RDWR, 0);
+    if (devnull >= 0) {
+        (void)sys_dup2(devnull, 0);
+        (void)sys_dup2(devnull, 1);
+        (void)sys_dup2(devnull, 2);
+        if (devnull > 2) sys_close(devnull);
+    } else {
+        sys_close(0);
+        sys_close(1);
+        sys_close(2);
+    }
+    log = (int)sys_open(WATCH_LOG_PATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND, 0644);
+    if (log < 0) sys_exit_group(1);
+
+    tiny_puts_fd(log, "watch start pid=");
+    tiny_putdec_fd(log, mypid);
+    tiny_puts_fd(log, "\n");
+
+    int applied_slot = -1;
+    int last_err_slot = -1;
+    int active_custom = 0;
+    uint32_t active_g0 = 0, active_m0 = 0;
+    uint32_t tick = 0;
+
+    for (;;) {
+        int raw = read_creative_style_raw(log);
+        int slot = color_mode_to_slot(raw);
+
+        if (slot > 0 && slot != applied_slot) {
+            if (slot == 1) {
+                struct isp_snapshot snap;
+                const struct isp_snapshot *sp = (load_best_stock_snap(&snap) == 0) ? &snap : 0;
+                int rc = isp_restore_stock(pa, sp);
+                tiny_puts_fd(log, "slot 01 (Standard) -> STOCK rc=");
+                if (rc < 0) tiny_puts_fd(log, "-");
+                tiny_putdec_fd(log, (uint32_t)(rc < 0 ? -rc : rc));
+                tiny_puts_fd(log, "\n");
+                if (rc == ISP_OK) {
+                    applied_slot = 1;
+                    active_custom = 0;
+                    last_err_slot = -1;
+                }
+            } else {
+                struct blook_v2 blk;
+                const char *src_dir = 0;
+                if (load_slot_blook(slot, &blk, &src_dir) != 0) {
+                    if (active_custom) {
+                        struct isp_snapshot snap;
+                        const struct isp_snapshot *sp = (load_best_stock_snap(&snap) == 0) ? &snap : 0;
+                        (void)isp_restore_stock(pa, sp);
+                        active_custom = 0;
+                    }
+                    applied_slot = slot;
+                    last_err_slot = -1;
+                    tiny_puts_fd(log, "slot ");
+                    tiny_putdec_fd(log, (uint32_t)slot);
+                    tiny_puts_fd(log, " -> no .blook (stock)\n");
+                } else {
+                    sys_sleep_ms(180u);
+                    struct isp_snapshot snap, scratch;
+                    (void)load_best_stock_snap(&snap);
+                    int rc = isp_take_stock_snapshot(pa, &snap, &scratch, 0u);
+                    struct isp_readback rb;
+                    rb.bad_words = 0;
+                    if (rc == ISP_OK) {
+                        (void)save_snapshot_file(STOCK_SNAP_PATH, &snap);
+                        rc = isp_apply_blook(pa, &blk, &snap, &rb);
+                    }
+                    if (rc == ISP_OK) {
+                        applied_slot = slot;
+                        active_custom = 1;
+                        last_err_slot = -1;
+                        (void)read_isp_sentinels(&active_g0, &active_m0);
+                        tiny_puts_fd(log, "slot ");
+                        tiny_putdec_fd(log, (uint32_t)slot);
+                        tiny_puts_fd(log, " -> ");
+                        tiny_puts_fd(log, blk.name);
+                        tiny_puts_fd(log, " (");
+                        tiny_puts_fd(log, src_dir);
+                        tiny_puts_fd(log, ", bad=");
+                        tiny_putdec_fd(log, rb.bad_words);
+                        tiny_puts_fd(log, ")\n");
+                    } else if (last_err_slot != slot) {
+                        last_err_slot = slot;
+                        tiny_puts_fd(log, "slot ");
+                        tiny_putdec_fd(log, (uint32_t)slot);
+                        tiny_puts_fd(log, " deferred: ");
+                        tiny_puts_fd(log, isp_strerror(rc));
+                        tiny_puts_fd(log, "\n");
+                    }
+                }
+            }
+        } else if (active_custom && (tick & 3u) == 0u) {
+            uint32_t g0 = 0, m0 = 0;
+            if (read_isp_sentinels(&g0, &m0) == 0 && (g0 != active_g0 || m0 != active_m0)) {
+                tiny_puts_fd(log, "slot ");
+                tiny_putdec_fd(log, (uint32_t)applied_slot);
+                tiny_puts_fd(log, " SRAM reset detected -> re-applying\n");
+                applied_slot = -1;
+                sys_sleep_ms(200u);
+                continue;
+            }
+        }
+
+        tick++;
+        sys_sleep_ms(350u);
+    }
+    return 0;
+}
+
 static int usage(const char *err) {
     if (err) {
         tiny_puts_fd(2, "ERROR: ");
@@ -379,6 +685,8 @@ static int usage(const char *err) {
         "  rx100_isp_test probe-mmio [avcam_pa_hex]\n"
         "  rx100_isp_test apply      <file.blook> [avcam_pa_hex]\n"
         "  rx100_isp_test restore    [avcam_pa_hex]\n"
+        "  rx100_isp_test watch      [avcam_pa_hex]\n"
+        "  rx100_isp_test stop       [avcam_pa_hex]\n"
         "  rx100_isp_test run-detached-noop <delay_s> <duration_s>\n"
         "  rx100_isp_test run-detached <file.blook> <delay_s> <duration_s> [avcam_pa_hex]\n");
     return 1;
@@ -396,7 +704,8 @@ int main_c(int argc, char **argv) {
     uint32_t delay = 0, duration = 0;
 
     /* Index of the optional trailing [avcam_pa_hex]; 0 = command does not take one */
-    int pa_idx = (str_eq(cmd, "probe-ddr") || str_eq(cmd, "probe-mmio") || str_eq(cmd, "restore")) ? 2
+    int pa_idx = (str_eq(cmd, "probe-ddr") || str_eq(cmd, "probe-mmio") ||
+                  str_eq(cmd, "restore") || str_eq(cmd, "watch") || str_eq(cmd, "stop")) ? 2
                : str_eq(cmd, "apply") ? 3
                : str_eq(cmd, "run-detached") ? 5 : 0;
     if (pa_idx != 0) {
@@ -412,6 +721,8 @@ int main_c(int argc, char **argv) {
     if (str_eq(cmd, "probe-mmio")) return do_probe_mmio(pa);
     if (str_eq(cmd, "apply"))      return do_apply(argv[2], pa);
     if (str_eq(cmd, "restore"))    return do_restore(pa);
+    if (str_eq(cmd, "watch"))      return do_watch(pa);
+    if (str_eq(cmd, "stop"))       return do_stop(pa);
     if (str_eq(cmd, "run-detached-noop")) {
         if (argc != 4 || !parse_times(&argv[2], &delay, &duration)) {
             return usage("need <delay_s 0..3600> <duration_s 1..3600>");

@@ -52,8 +52,7 @@ static void log_line(const char *msg) {
 }
 
 static int is_allowed_custom_slot(int style_enum) {
-    return (style_enum == 2 || style_enum == 7 || style_enum == 8 ||
-            style_enum == 9 || style_enum == 12);
+    return (style_enum >= 2 && style_enum <= 13);
 }
 
 static void build_slot_path(int style_enum, char out[64]) {

@@ -36,7 +36,14 @@ BLOOK_VALID_FLAGS = (
 )
 
 # Stock RX100 II Creative Style menu enum slots (1 = Standard / stock; 0 is invalid)
-VALID_CUSTOM_STYLE_SLOTS = frozenset({2, 7, 8, 9, 12})
+# Maps to WrapperCreativeStyle enum 2..13:
+#   2=Vivid, 3=Neutral, 4=Clear, 5=Deep, 6=Light, 7=Portrait,
+#   8=Landscape, 9=Sunset, 10=Night, 11=Autumn, 12=B&W, 13=Sepia
+VALID_CUSTOM_STYLE_SLOTS = frozenset(range(2, 14))
+
+# Real stock Standard Creative Style 3x3 Q10 color matrix captured live from RX100M2 v1.10
+# (0xF401550C / 0xF401C308). Row sums = (1024, 1024, 1025).
+STOCK_STANDARD_MAT_Q10 = (1252, -257, 29, -98, 1227, -105, 37, -256, 1244)
 
 # Hardware 9-segment piecewise gamma layout (verified live on RX100M2 v1.10 at 0xF4015494)
 # Diffuse white (1023) sits around input ~1024/2048 (+1 stop highlight headroom in 1024..2047).
@@ -500,6 +507,19 @@ def compile_cube(cube: CubeLUT, scatter: Sequence[int], name: str | None = None,
     }
 
 
+def mat3_mul_q10(look: Sequence[int], stock: Sequence[int]) -> List[int]:
+    """Compose Q10 3x3 matrices matching C mat3_mul_q10_i32(): out = clamp_s13((look * stock + 512) >> 10)."""
+    out: List[int] = []
+    for r in range(3):
+        for c in range(3):
+            acc = 512
+            for k in range(3):
+                acc += int(look[r * 3 + k]) * int(stock[k * 3 + c])
+            v = acc >> 10
+            out.append(max(-4096, min(4095, v)))
+    return out
+
+
 def make_parametric_recipe(spec: dict, scatter: Sequence[int]) -> dict:
     """Build a `.blook` v2 from parametric piecewise gamma + 3x3 matrix + 3D LUT tune."""
     name = spec["name"][:31]
@@ -537,6 +557,8 @@ def make_parametric_recipe(spec: dict, scatter: Sequence[int]) -> dict:
         m = [int(v) for v in spec["matrix_q10"]]
         if len(m) != 9:
             raise ValueError("matrix_q10 must have 9 ints")
+        if spec.get("precompose_stock_standard", False):
+            m = mat3_mul_q10(m, STOCK_STANDARD_MAT_Q10)
         mat_main = m
         mat_lv = m
         flags |= BLOOK_HAS_MATRIX | BLOOK_HAS_LV_MATRIX
@@ -553,7 +575,8 @@ def make_parametric_recipe(spec: dict, scatter: Sequence[int]) -> dict:
         mat_lv = m
         flags |= BLOOK_HAS_LV_MATRIX
 
-    if spec.get("compose_matrix", True) and (flags & (BLOOK_HAS_MATRIX | BLOOK_HAS_LV_MATRIX)):
+    default_compose = not spec.get("precompose_stock_standard", False)
+    if spec.get("compose_matrix", default_compose) and (flags & (BLOOK_HAS_MATRIX | BLOOK_HAS_LV_MATRIX)):
         flags |= BLOOK_MATRIX_COMPOSE
 
     # Optional 3D LUT chroma/luma tuning using CXD4132 companded chroma nodes

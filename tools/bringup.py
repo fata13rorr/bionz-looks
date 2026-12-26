@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import os
 import pathlib
 import struct
@@ -283,6 +284,7 @@ class PmcaSenserAdapter:
         self.pmca_dir = pmca_dir
         self.timeout_ms = timeout_ms
         self._ctx = None
+        self._auth = None
         self._cam = None
         self._dev = None
 
@@ -322,8 +324,10 @@ class PmcaSenserAdapter:
 
         dev = devices[0]
         if isinstance(dev, SonyMscExtCmdDevice):
-            # Stage 1: authenticate on MSC and switch into Service Mode
-            SonySenserAuthDevice(dev.driver).authenticate()
+            # Stage 1: start + authenticate on MSC to switch into Service Mode
+            auth1 = SonySenserAuthDevice(dev.driver)
+            auth1.start()
+            auth1.authenticate()
             dev = None
             for _ in range(40):
                 time.sleep(0.5)
@@ -340,41 +344,53 @@ class PmcaSenserAdapter:
         if not isinstance(dev, SonySenserDevice):
             raise BringupError(f"Unsupported USB device mode: {type(dev).__name__}")
 
-        # Stage 2: authenticate on the senser vendor-specific interface
-        SonySenserAuthDevice(dev.driver).authenticate()
+        # Stage 2: start + authenticate on the senser vendor-specific interface
+        self._auth = SonySenserAuthDevice(dev.driver)
+        self._auth.start()
+        self._auth.authenticate()
         self._dev = dev
         self._cam = SonySenserCamera(dev)
+        self._cam.readHasp()
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        if self._auth is not None:
+            try:
+                self._auth.stop()
+            except Exception:
+                pass
         if self._ctx is not None:
             self._ctx.__exit__(exc_type, exc, tb)
 
     def readMemory(self, address: int, length: int) -> bytes:
-        return self._cam.readMemory(address, length)
+        buf = io.BytesIO()
+        self._cam.readMemory(address, length, buf)
+        return buf.getvalue()
 
     def readHasp(self) -> bytes:
-        return self._cam.readHasp()
+        res = self._cam.readHasp()
+        return res if isinstance(res, (bytes, bytearray)) else bytes(str(res), "ascii")
 
     def writeFile(self, path: str, data: bytes) -> None:
         self._cam.writeFile(path, data)
 
     def readFile(self, path: str) -> bytes:
-        return self._cam.readFile(path)
+        buf = io.BytesIO()
+        self._cam.readFile(path, buf)
+        return buf.getvalue()
 
     def runShellCommand(self, command: str) -> str:
-        from pmca.usb.sony import SonySenserTerminal
-
-        term = SonySenserTerminal(self._dev)
-        term.open()
+        self._cam.setTerminalEnable(False)
+        self._cam.setTerminalEnable(True)
         try:
             marker = "__BL_DONE__"
             payload = f"{command}; echo {marker}\n".encode("ascii")
-            term.write(payload)
+            for i in range(0, len(payload), 0x40):
+                self._dev.writeTerminal(payload[i : i + 0x40])
             buf = bytearray()
             deadline = time.time() + 15.0
             while time.time() < deadline:
-                chunk = term.read(4096)
+                chunk = self._dev.readTerminal()
                 if chunk:
                     buf.extend(chunk)
                     if marker.encode("ascii") in buf:
@@ -384,7 +400,7 @@ class PmcaSenserAdapter:
             return buf.decode("utf-8", errors="replace")
         finally:
             try:
-                term.close()
+                self._cam.setTerminalEnable(False)
             except Exception:
                 pass
 

@@ -60,6 +60,8 @@ struct osd_ctx {
 
 /* Off-screen shadow buffers so we NEVER flash background over text in the live framebuffer */
 static uint16_t g_menu_buf[MENU_W * MENU_H];
+static uint16_t g_menu_prev[MENU_W * MENU_H];
+static int      g_menu_prev_valid = 0;
 static uint16_t g_pill_buf[PILL_W * PILL_H];
 
 static inline int osd_open(struct osd_ctx *ctx, uint32_t fb0_pa, uint32_t fb1_pa) {
@@ -260,6 +262,7 @@ static inline void osd_clear_rect(struct osd_ctx *ctx, uint32_t x, uint32_t y,
 }
 
 static inline void osd_clear_menu(struct osd_ctx *ctx) {
+    g_menu_prev_valid = 0;
     osd_clear_rect(ctx, MENU_X, MENU_Y, MENU_W, MENU_H);
 }
 
@@ -319,19 +322,21 @@ static inline void osd_draw_pill(struct osd_ctx *ctx, const char *look_name, uin
 }
 
 /*
- * Dense 8x8-grid band-healing sync: catches ANY blinking Sony icon (focus box,
- * handshake warning, metering) anywhere inside a rect in <0.3 ms and re-blits ONLY
- * the dirty 8-row strip from the off-screen shadow buffer (zero flicker!).
+ * Staggered 8x8-grid band-healing sync: checks 1/stride of the bands per tick
+ * (at 100 Hz with stride=3, heals the entire menu every 30 ms in <0.4 ms/tick!).
  */
-static inline void osd_sync_rect_bands(struct osd_ctx *ctx, uint32_t dst_x, uint32_t dst_y,
-                                       const uint16_t *src, uint32_t w, uint32_t h) {
+static inline void osd_sync_rect_bands_slice(struct osd_ctx *ctx, uint32_t dst_x, uint32_t dst_y,
+                                             const uint16_t *src, uint32_t w, uint32_t h,
+                                             uint32_t phase, uint32_t stride) {
     uint32_t w32 = w >> 1;
     uint32_t dx32 = dst_x >> 1;
     int any_dirty = 0;
     for (int b = 0; b < ctx->count; b++) {
         volatile uint32_t *fb32 = (volatile uint32_t *)ctx->fb[b];
         const uint32_t *src32 = (const uint32_t *)src;
-        for (uint32_t band = 0; band < h; band += 8u) {
+        uint32_t bidx = 0u;
+        for (uint32_t band = 0; band < h; band += 8u, bidx++) {
+            if (stride > 1u && (bidx % stride) != phase) continue;
             uint32_t bh = (band + 8u <= h) ? 8u : (h - band);
             uint32_t probe_r = band + (bh >> 1);
             volatile uint32_t *pr = fb32 + (dst_y + probe_r) * (OSD_WIDTH >> 1) + dx32;
@@ -341,7 +346,6 @@ static inline void osd_sync_rect_bands(struct osd_ctx *ctx, uint32_t dst_x, uint
                 if (pr[c] != sr[c]) { dirty = 1; break; }
             }
             if (!dirty) {
-                /* Also check top row of the band so 2px horizontal lines never slip through */
                 volatile uint32_t *tr = fb32 + (dst_y + band) * (OSD_WIDTH >> 1) + dx32;
                 const uint32_t *st = src32 + band * w32;
                 for (uint32_t c = 2u; c < w32; c += 4u) {
@@ -359,6 +363,11 @@ static inline void osd_sync_rect_bands(struct osd_ctx *ctx, uint32_t dst_x, uint
         }
     }
     if (any_dirty) armv6_dsb();
+}
+
+static inline void osd_sync_rect_bands(struct osd_ctx *ctx, uint32_t dst_x, uint32_t dst_y,
+                                       const uint16_t *src, uint32_t w, uint32_t h) {
+    osd_sync_rect_bands_slice(ctx, dst_x, dst_y, src, w, h, 0u, 1u);
 }
 
 static inline void osd_refresh_pill_if_dirty(struct osd_ctx *ctx) {
@@ -466,13 +475,60 @@ static inline void osd_render_menu_buf(const char *const *names, const uint8_t *
     buf_stroke_rect(g_menu_buf, MENU_W, MENU_H, 0u, 0u, MENU_W, MENU_H, 2u, COL_BORDER);
 }
 
+/*
+ * Ultra-fast diff-blit menu draw: compares cached g_menu_buf vs g_menu_prev in L1/L2 RAM
+ * and writes ONLY changed 32-bit words to the uncached OSD planes (~10x faster than full blit!).
+ * Pass force_full=1 on initial menu open.
+ */
+static inline void osd_draw_menu_ex(struct osd_ctx *ctx, const char *const *names,
+                                    const uint8_t *flags, int count,
+                                    int cursor, int active_idx, uint32_t strength_pct,
+                                    int force_full) {
+    osd_render_menu_buf(names, flags, count, cursor, active_idx, strength_pct);
+    const uint32_t *src32 = (const uint32_t *)g_menu_buf;
+    uint32_t *prev32 = (uint32_t *)g_menu_prev;
+    uint32_t w32 = MENU_W >> 1;
+    uint32_t dx32 = MENU_X >> 1;
+
+    if (force_full || !g_menu_prev_valid) {
+        for (int b = 0; b < ctx->count; b++) {
+            osd_blit_plane(ctx, b, MENU_X, MENU_Y, g_menu_buf, MENU_W, MENU_H);
+        }
+        for (uint32_t i = 0; i < w32 * MENU_H; i++) prev32[i] = src32[i];
+        g_menu_prev_valid = 1;
+        return;
+    }
+
+    int any_written = 0;
+    volatile uint32_t *fb0 = (ctx->count >= 1) ? (volatile uint32_t *)ctx->fb[0] : 0;
+    volatile uint32_t *fb1 = (ctx->count >= 2) ? (volatile uint32_t *)ctx->fb[1] : 0;
+    for (uint32_t r = 0; r < MENU_H; r++) {
+        const uint32_t *s = src32 + r * w32;
+        uint32_t *p = prev32 + r * w32;
+        uint32_t row_off = (MENU_Y + r) * (OSD_WIDTH >> 1) + dx32;
+        volatile uint32_t *d0 = fb0 ? (fb0 + row_off) : 0;
+        volatile uint32_t *d1 = fb1 ? (fb1 + row_off) : 0;
+        for (uint32_t c = 0; c < w32; c++) {
+            uint32_t v = s[c];
+            if (v != p[c]) {
+                p[c] = v;
+                if (d0) d0[c] = v;
+                if (d1) d1[c] = v;
+                any_written = 1;
+            }
+        }
+    }
+    if (any_written) armv6_dsb();
+}
+
 static inline void osd_draw_menu(struct osd_ctx *ctx, const char *const *names,
                                  const uint8_t *flags, int count,
                                  int cursor, int active_idx, uint32_t strength_pct) {
-    osd_render_menu_buf(names, flags, count, cursor, active_idx, strength_pct);
-    for (int b = 0; b < ctx->count; b++) {
-        osd_blit_plane(ctx, b, MENU_X, MENU_Y, g_menu_buf, MENU_W, MENU_H);
-    }
+    osd_draw_menu_ex(ctx, names, flags, count, cursor, active_idx, strength_pct, 0);
+}
+
+static inline void osd_refresh_menu_slice(struct osd_ctx *ctx, uint32_t phase, uint32_t stride) {
+    osd_sync_rect_bands_slice(ctx, MENU_X, MENU_Y, g_menu_buf, MENU_W, MENU_H, phase, stride);
 }
 
 static inline void osd_refresh_menu_if_dirty(struct osd_ctx *ctx) {

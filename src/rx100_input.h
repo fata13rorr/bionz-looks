@@ -37,9 +37,14 @@
 #define KEY_RELEASE_CAP         0x000000A7u /* Shutter S2 full-press */
 #define KEY_TACT_PLAY           0x000001F7u
 #define KEY_TACT_DELETE         0x000001F8u /* ? / Trash button */
-#define KEY_TACT_DISP           0x000001F9u
+#define KEY_TACT_DISP           0x000001F9u /* UP / DISP button on RX100 II */
 #define KEY_TACT_FN             0x00007095u /* Fn button */
+#define KEY_TACT_DOWN_BI        0x000070A9u
+#define KEY_TACT_LEFT_BI        0x000070AAu
+#define KEY_TACT_RIGHT_BI       0x000070ABu
+#define KEY_TACT_UP_BI          0x000070ADu
 #define KEY_TACT_5WAY_ALL       0x000070C3u /* 5-way D-Pad + Center bitmask */
+#define KEY_TACT_ENTER_BI       0x000070C4u
 #define KEY_USB_JACK            0x07000001u
 #define KEY_OTHER_KURU_LEFT     0x10000000u
 #define KEY_OTHER_KURU_RIGHT    0x10000001u
@@ -57,6 +62,13 @@
 #define FIVEWAY_LEFT_MASK       0x0808u
 #define FIVEWAY_CENTER_MASK     0x1010u
 
+/* Clean normalized 5-way navigation bits for edge-triggered menu control */
+#define NAV_UP                  (1u << 0)
+#define NAV_DOWN                (1u << 1)
+#define NAV_LEFT                (1u << 2)
+#define NAV_RIGHT               (1u << 3)
+#define NAV_OK                  (1u << 4)
+
 enum {
     KSLOT_DELETE = 0,
     KSLOT_5WAY,
@@ -71,6 +83,11 @@ enum {
     KSLOT_RIGHT,
     KSLOT_ENTER,
     KSLOT_DISP,
+    KSLOT_UP_BI,
+    KSLOT_DOWN_BI,
+    KSLOT_LEFT_BI,
+    KSLOT_RIGHT_BI,
+    KSLOT_ENTER_BI,
     KSLOT_WHEEL,
     KSLOT_WHEEL_L,
     KSLOT_WHEEL_R,
@@ -96,6 +113,11 @@ static const uint32_t KSLOT_CODES[KSLOT_COUNT] = {
     KEY_TACT_RIGHT,
     KEY_TACT_ENTER,
     KEY_TACT_DISP,
+    KEY_TACT_UP_BI,
+    KEY_TACT_DOWN_BI,
+    KEY_TACT_LEFT_BI,
+    KEY_TACT_RIGHT_BI,
+    KEY_TACT_ENTER_BI,
     KEY_OTHER_WHEEL,
     KEY_OTHER_WHEEL_LEFT,
     KEY_OTHER_WHEEL_RIGHT,
@@ -384,15 +406,31 @@ static inline uint32_t rx100_input_status(const struct rx100_input_ctx *ctx, int
     return st2;
 }
 
-/* Unified 5-way navigation state (combines 0x70C3 bitmask + individual tactile fallbacks) */
+/*
+ * Normalized 5-way navigation bitmask (NAV_UP/DOWN/LEFT/RIGHT/OK).
+ * Combines 0x70C3 bitmask + individual tactile buttons (including KEY_TACT_DISP = UP on RX100 II!)
+ * and *_BI variants so UP/DOWN/LEFT/RIGHT/OK never miss a single press.
+ */
 static inline uint32_t rx100_input_read_nav(const struct rx100_input_ctx *ctx) {
-    uint32_t fw = rx100_input_status(ctx, KSLOT_5WAY);
-    if (rx100_input_status(ctx, KSLOT_UP))    fw |= FIVEWAY_UP_MASK;
-    if (rx100_input_status(ctx, KSLOT_DOWN))  fw |= FIVEWAY_DOWN_MASK;
-    if (rx100_input_status(ctx, KSLOT_LEFT))  fw |= FIVEWAY_LEFT_MASK;
-    if (rx100_input_status(ctx, KSLOT_RIGHT)) fw |= FIVEWAY_RIGHT_MASK;
-    if (rx100_input_status(ctx, KSLOT_ENTER)) fw |= FIVEWAY_CENTER_MASK;
-    return fw;
+    uint32_t fw  = rx100_input_status(ctx, KSLOT_5WAY);
+    uint32_t nav = 0u;
+    if ((fw & FIVEWAY_UP_MASK) ||
+        rx100_input_status(ctx, KSLOT_UP) ||
+        rx100_input_status(ctx, KSLOT_DISP) ||
+        rx100_input_status(ctx, KSLOT_UP_BI))       nav |= NAV_UP;
+    if ((fw & FIVEWAY_DOWN_MASK) ||
+        rx100_input_status(ctx, KSLOT_DOWN) ||
+        rx100_input_status(ctx, KSLOT_DOWN_BI))     nav |= NAV_DOWN;
+    if ((fw & FIVEWAY_LEFT_MASK) ||
+        rx100_input_status(ctx, KSLOT_LEFT) ||
+        rx100_input_status(ctx, KSLOT_LEFT_BI))     nav |= NAV_LEFT;
+    if ((fw & FIVEWAY_RIGHT_MASK) ||
+        rx100_input_status(ctx, KSLOT_RIGHT) ||
+        rx100_input_status(ctx, KSLOT_RIGHT_BI))    nav |= NAV_RIGHT;
+    if ((fw & FIVEWAY_CENTER_MASK) ||
+        rx100_input_status(ctx, KSLOT_ENTER) ||
+        rx100_input_status(ctx, KSLOT_ENTER_BI))    nav |= NAV_OK;
+    return nav;
 }
 
 /* Re-asserts directly against live RAM (no stale local cache!) */
@@ -409,6 +447,7 @@ static inline void rx100_input_set_menu_inhibit(struct rx100_input_ctx *ctx, uin
     static const int menu_slots[] = {
         KSLOT_5WAY, KSLOT_UP, KSLOT_DOWN, KSLOT_LEFT, KSLOT_RIGHT,
         KSLOT_ENTER, KSLOT_DISP,
+        KSLOT_UP_BI, KSLOT_DOWN_BI, KSLOT_LEFT_BI, KSLOT_RIGHT_BI, KSLOT_ENTER_BI,
         KSLOT_WHEEL, KSLOT_WHEEL_L, KSLOT_WHEEL_R, KSLOT_KURU_L, KSLOT_KURU_R,
         KSLOT_RING, KSLOT_RING_L, KSLOT_RING_R
     };
@@ -424,11 +463,19 @@ static inline void rx100_input_set_menu_inhibit(struct rx100_input_ctx *ctx, uin
 }
 
 /* Consume a single rotary pulse from a tracked dial slot (only call while menu_inhibit=1) */
-static inline uint32_t rx100_input_consume_slot(struct rx100_input_ctx *ctx, int kslot) {
+static inline uint32_t rx100_input_consume_slot(struct rx100_input_ctx *ctx, int kslot,
+                                                uint32_t *out_sub, uint32_t *out_ex) {
+    if (out_sub) *out_sub = 0u;
+    if (out_ex)  *out_ex  = 0u;
     if (kslot < 0 || kslot >= KSLOT_COUNT || !ctx->key_st2_ptr[kslot]) return 0u;
-    uint32_t st = *ctx->key_st2_ptr[kslot];
+    volatile uint32_t *p = ctx->key_st2_ptr[kslot];
+    uint32_t st = *p;
     if (st == 0u || st >= 0x7FFFFFFCu) return 0u;
-    *ctx->key_st2_ptr[kslot] = 0u;
+    /* Safely read sibling sub_key_code (+0x04) & ex_info (+0x0C) when on the same 4KB page */
+    uintptr_t addr = (uintptr_t)p;
+    if (out_sub && (addr & 0xFFFu) >= 4u)       *out_sub = *(p - 1);
+    if (out_ex  && (addr & 0xFFFu) <= 0xFF8u)   *out_ex  = *(p + 1);
+    *p = 0u;
     armv6_dsb();
     return st;
 }
@@ -437,15 +484,21 @@ static inline int rx100_input_consume_dial(struct rx100_input_ctx *ctx,
                                            int slot_main, int slot_l, int slot_r,
                                            uint32_t *out_raw) {
     if (out_raw) *out_raw = 0u;
-    uint32_t l = rx100_input_consume_slot(ctx, slot_l);
-    uint32_t r = rx100_input_consume_slot(ctx, slot_r);
+    uint32_t l = rx100_input_consume_slot(ctx, slot_l, 0, 0);
+    uint32_t r = rx100_input_consume_slot(ctx, slot_r, 0, 0);
     if (l) { if (out_raw) *out_raw = l; return -1; }
     if (r) { if (out_raw) *out_raw = r; return +1; }
-    uint32_t m = rx100_input_consume_slot(ctx, slot_main);
+    uint32_t sub = 0u, ex = 0u;
+    uint32_t m = rx100_input_consume_slot(ctx, slot_main, &sub, &ex);
     if (!m) return 0;
     if (out_raw) *out_raw = m;
-    /* Sony combined rotary status: 1 or negative = CCW (-1), 2 or positive = CW (+1) */
-    if (m == 1u || (int32_t)m < 0) return -1;
+    /* Check explicit CCW indicators in sub_key_code, ex_info, or signed status */
+    if (sub == KEY_OTHER_WHEEL_LEFT || sub == KEY_OTHER_RING_LEFT ||
+        sub == KEY_OTHER_KURU_LEFT  || sub == 1u ||
+        (int32_t)ex < 0 || ex == 1u ||
+        m == 1u || (int32_t)m < 0) {
+        return -1;
+    }
     return +1;
 }
 

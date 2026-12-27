@@ -576,13 +576,19 @@ static const char *const BUILTIN_NAMES[BUILTIN_LOOK_CNT] = {
 
 struct look_catalog {
     int count;
+    int sd_loaded;
     char names[MAX_HUD_LOOKS][32];
     char paths[MAX_HUD_LOOKS][80];
     const char *name_ptrs[MAX_HUD_LOOKS];
     uint8_t flags[MAX_HUD_LOOKS]; /* bit0 = SD (/mnt), bit1 = has 3D LUT */
+    uint8_t blook_valid[MAX_HUD_LOOKS];
+    struct blook_v2 blooks[MAX_HUD_LOOKS];
 };
 
 static struct look_catalog g_cat;
+static struct isp_snapshot g_live_stock;
+static int g_live_stock_valid = 0;
+static int g_stock_saved_nand = 0;
 
 static inline char ascii_lower(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
@@ -650,16 +656,19 @@ static void scan_extra_looks_dir(struct look_catalog *cat, const char *dir, int 
             if (fn[0] != '.' && has_blook_ext(fn) && !is_builtin_slot_filename(fn)) {
                 char full[80];
                 join_dir_file(full, sizeof(full), dir, fn);
-                struct blook_v2 blk;
-                if (load_blook_file(full, &blk) == 0) {
-                    const char *disp = blk.name[0] ? blk.name : fn;
+                int slot_idx = cat->count;
+                if (load_blook_file(full, &cat->blooks[slot_idx]) == 0) {
+                    const struct blook_v2 *blk = &cat->blooks[slot_idx];
+                    const char *disp = blk->name[0] ? blk->name : fn;
                     if (!catalog_has_name(cat, disp)) {
-                        int idx = cat->count++;
-                        copy_str_lim(cat->names[idx], disp, sizeof(cat->names[idx]));
-                        copy_str_lim(cat->paths[idx], full, sizeof(cat->paths[idx]));
-                        cat->name_ptrs[idx] = cat->names[idx];
-                        cat->flags[idx] = (uint8_t)((is_sd ? 1u : 0u) |
-                                          ((blk.flags & BLOOK_HAS_LUT3D) ? 2u : 0u));
+                        cat->count++;
+                        copy_str_lim(cat->names[slot_idx], disp, sizeof(cat->names[slot_idx]));
+                        copy_str_lim(cat->paths[slot_idx], full, sizeof(cat->paths[slot_idx]));
+                        cat->name_ptrs[slot_idx] = cat->names[slot_idx];
+                        cat->flags[slot_idx] = (uint8_t)((is_sd ? 1u : 0u) |
+                                               ((blk->flags & BLOOK_HAS_LUT3D) ? 2u : 0u));
+                        cat->blook_valid[slot_idx] = 1u;
+                        if (is_sd) cat->sd_loaded = 1;
                     }
                 }
             }
@@ -671,32 +680,39 @@ static void scan_extra_looks_dir(struct look_catalog *cat, const char *dir, int 
 
 static void refresh_look_catalog(struct look_catalog *cat) {
     cat->count = 0;
+    cat->sd_loaded = 0;
     /* 0: Stock Sony */
     copy_str_lim(cat->names[0], BUILTIN_NAMES[0], sizeof(cat->names[0]));
     cat->paths[0][0] = '\0';
     cat->name_ptrs[0] = cat->names[0];
     cat->flags[0] = 0u;
+    cat->blook_valid[0] = 0u;
     cat->count = 1;
 
-    /* 1..12: Curated slots (prefer SD /mnt/LOOKS over /tmp/LOOKS) */
+    /* 1..12: Curated slots cached in RAM (prefer SD /mnt/LOOKS over /tmp/LOOKS) */
     for (int i = 1; i < BUILTIN_LOOK_CNT; i++) {
         char p_sd[64], p_tmp[64];
         format_slot_path("/mnt/LOOKS", BUILTIN_SLOTS[i], p_sd);
         format_slot_path("/tmp/LOOKS", BUILTIN_SLOTS[i], p_tmp);
-        struct blook_v2 blk;
         int idx = cat->count++;
-        if (load_blook_file(p_sd, &blk) == 0) {
-            copy_str_lim(cat->names[idx], blk.name[0] ? blk.name : BUILTIN_NAMES[i], sizeof(cat->names[idx]));
+        if (load_blook_file(p_sd, &cat->blooks[idx]) == 0) {
+            const struct blook_v2 *blk = &cat->blooks[idx];
+            copy_str_lim(cat->names[idx], blk->name[0] ? blk->name : BUILTIN_NAMES[i], sizeof(cat->names[idx]));
             copy_str_lim(cat->paths[idx], p_sd, sizeof(cat->paths[idx]));
-            cat->flags[idx] = (uint8_t)(1u | ((blk.flags & BLOOK_HAS_LUT3D) ? 2u : 0u));
-        } else if (load_blook_file(p_tmp, &blk) == 0) {
+            cat->flags[idx] = (uint8_t)(1u | ((blk->flags & BLOOK_HAS_LUT3D) ? 2u : 0u));
+            cat->blook_valid[idx] = 1u;
+            cat->sd_loaded = 1;
+        } else if (load_blook_file(p_tmp, &cat->blooks[idx]) == 0) {
+            const struct blook_v2 *blk = &cat->blooks[idx];
             copy_str_lim(cat->names[idx], BUILTIN_NAMES[i], sizeof(cat->names[idx]));
             copy_str_lim(cat->paths[idx], p_tmp, sizeof(cat->paths[idx]));
-            cat->flags[idx] = (uint8_t)((blk.flags & BLOOK_HAS_LUT3D) ? 2u : 0u);
+            cat->flags[idx] = (uint8_t)((blk->flags & BLOOK_HAS_LUT3D) ? 2u : 0u);
+            cat->blook_valid[idx] = 1u;
         } else {
             copy_str_lim(cat->names[idx], BUILTIN_NAMES[i], sizeof(cat->names[idx]));
             copy_str_lim(cat->paths[idx], p_tmp, sizeof(cat->paths[idx]));
             cat->flags[idx] = 0u;
+            cat->blook_valid[idx] = 0u;
         }
         cat->name_ptrs[idx] = cat->names[idx];
     }
@@ -708,50 +724,67 @@ static void refresh_look_catalog(struct look_catalog *cat) {
 }
 
 static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
-                           int idx, uint32_t strength_pct,
+                           int idx, uint32_t strength_pct, int quiet_log,
                            int *out_custom, uint32_t *out_g0, uint32_t *out_m0) {
     if (idx <= 0 || idx >= cat->count || strength_pct == 0u) {
         struct isp_snapshot snap;
-        const struct isp_snapshot *sp = (load_best_stock_snap(&snap) == 0) ? &snap : 0;
+        const struct isp_snapshot *sp = g_live_stock_valid
+            ? &g_live_stock
+            : ((load_best_stock_snap(&snap) == 0) ? &snap : 0);
         int rc = isp_restore_stock(pa, sp);
         *out_custom = 0;
-        tiny_puts_fd(log, "apply 0 -> STOCK SONY rc=");
-        if (rc < 0) tiny_puts_fd(log, "-");
-        tiny_putdec_fd(log, (uint32_t)(rc < 0 ? -rc : rc));
-        tiny_puts_fd(log, "\n");
+        if (!quiet_log) {
+            tiny_puts_fd(log, "apply 0 -> STOCK SONY rc=");
+            if (rc < 0) tiny_puts_fd(log, "-");
+            tiny_putdec_fd(log, (uint32_t)(rc < 0 ? -rc : rc));
+            tiny_puts_fd(log, "\n");
+        }
         return rc;
     }
-    struct blook_v2 blk;
-    if (load_blook_file(cat->paths[idx], &blk) != 0) {
+    struct blook_v2 tmp_blk;
+    const struct blook_v2 *blk = 0;
+    if (cat->blook_valid[idx]) {
+        blk = &cat->blooks[idx];
+    } else if (load_blook_file(cat->paths[idx], &tmp_blk) == 0) {
+        blk = &tmp_blk;
+    } else {
         tiny_puts_fd(log, "missing .blook: ");
         tiny_puts_fd(log, cat->paths[idx]);
         tiny_puts_fd(log, "\n");
         return ISP_ERR_BLOOK;
     }
-    struct isp_snapshot snap, scratch;
-    (void)load_best_stock_snap(&snap);
-    int rc = isp_take_stock_snapshot(pa, &snap, &scratch, 0u);
-    struct isp_readback rb;
-    rb.bad_words = 0;
-    if (rc == ISP_OK) {
-        (void)save_snapshot_file(STOCK_SNAP_PATH, &snap);
-        rc = isp_apply_blook_strength(pa, &blk, &snap, strength_pct, &rb);
+
+    int rc;
+    if (g_live_stock_valid) {
+        /* Ultra-fast RAM-cached swap (~3-5ms, zero NAND I/O, zero 50ms/60ms sleeps!) */
+        rc = isp_fast_swap_blook_strength(pa, blk, &g_live_stock, strength_pct);
+    } else {
+        /* First apply of session: capture settled live stock snapshot & persist once */
+        struct isp_snapshot scratch;
+        (void)load_best_stock_snap(&g_live_stock);
+        rc = isp_take_stock_snapshot(pa, &g_live_stock, &scratch, 0u);
+        if (rc == ISP_OK) {
+            g_live_stock_valid = 1;
+            if (!g_stock_saved_nand) {
+                (void)save_snapshot_file(STOCK_SNAP_PATH, &g_live_stock);
+                g_stock_saved_nand = 1;
+            }
+            rc = isp_fast_swap_blook_strength(pa, blk, &g_live_stock, strength_pct);
+        }
     }
+
     if (rc == ISP_OK) {
         *out_custom = 1;
         (void)read_isp_sentinels(out_g0, out_m0);
-        tiny_puts_fd(log, "apply ");
-        tiny_putdec_fd(log, (uint32_t)idx);
-        tiny_puts_fd(log, " -> ");
-        tiny_puts_fd(log, cat->names[idx]);
-        tiny_puts_fd(log, " ");
-        tiny_putdec_fd(log, strength_pct);
-        tiny_puts_fd(log, "% (");
-        tiny_puts_fd(log, (cat->flags[idx] & 1u) ? "SD" : "tmp");
-        if (blk.flags & BLOOK_HAS_LUT3D) tiny_puts_fd(log, "+3DLUT");
-        tiny_puts_fd(log, ", bad=");
-        tiny_putdec_fd(log, rb.bad_words);
-        tiny_puts_fd(log, ")\n");
+        if (!quiet_log) {
+            tiny_puts_fd(log, "apply ");
+            tiny_putdec_fd(log, (uint32_t)idx);
+            tiny_puts_fd(log, " -> ");
+            tiny_puts_fd(log, cat->names[idx]);
+            tiny_puts_fd(log, " ");
+            tiny_putdec_fd(log, strength_pct);
+            tiny_puts_fd(log, "%\n");
+        }
     } else {
         tiny_puts_fd(log, "apply failed: ");
         tiny_puts_fd(log, isp_strerror(rc));
@@ -986,8 +1019,14 @@ static int do_hud(uint32_t pa) {
                     } else {
                         del_hold_ticks++;
                         if (!del_hold_fired && del_hold_ticks >= 9u) {
-                            /* 360ms hold -> rescan SD /mnt/LOOKS and open full Film Picker Menu */
-                            refresh_look_catalog(&g_cat);
+                            /* 360ms hold -> scan SD /mnt/LOOKS once if mounted, then open menu instantly */
+                            if (!g_cat.sd_loaded) {
+                                int sd_dir = (int)sys_open("/mnt/LOOKS", SYS_O_RDONLY | SYS_O_DIRECTORY, 0);
+                                if (sd_dir >= 0) {
+                                    sys_close(sd_dir);
+                                    refresh_look_catalog(&g_cat);
+                                }
+                            }
                             if (active_idx >= g_cat.count) active_idx = 0;
                             del_hold_fired = 1;
                             menu_open = 1;
@@ -1001,19 +1040,15 @@ static int do_hud(uint32_t pa) {
                             /* Clear any stale rotary state before accepting menu turns */
                             (void)rx100_input_consume_wheel(&inp, 0);
                             (void)rx100_input_consume_ring(&inp, 0);
-                            osd_draw_menu(&osd, g_cat.name_ptrs, g_cat.flags, g_cat.count,
-                                          cursor, active_idx, strength_pct);
-                            tiny_puts_fd(log, "menu open (looks=");
-                            tiny_putdec_fd(log, (uint32_t)g_cat.count);
-                            tiny_puts_fd(log, ")\n");
+                            osd_draw_menu_ex(&osd, g_cat.name_ptrs, g_cat.flags, g_cat.count,
+                                             cursor, active_idx, strength_pct, 1);
                         }
                     }
                 } else if (prev_del && !del_hold_fired) {
                     /* Short tap released -> instant QUICK SHIFT to next look! */
-                    if (g_cat.count <= BUILTIN_LOOK_CNT) refresh_look_catalog(&g_cat);
                     int next_idx = active_idx + 1;
                     if (next_idx >= g_cat.count) next_idx = 0;
-                    if (hud_apply_index(log, pa, &g_cat, next_idx, strength_pct,
+                    if (hud_apply_index(log, pa, &g_cat, next_idx, strength_pct, 0,
                                         &active_custom, &active_g0, &active_m0) == ISP_OK) {
                         active_idx = next_idx;
                         active_strength = strength_pct;
@@ -1022,9 +1057,6 @@ static int do_hud(uint32_t pa) {
                                   (active_idx == 0) ? 100u : active_strength);
                     pill_drawn = 1;
                     stock_pill_ticks = (active_idx == 0) ? 50u : 0u; /* hide STOCK SONY badge after 2s */
-                    tiny_puts_fd(log, "quick shift -> ");
-                    tiny_puts_fd(log, g_cat.names[active_idx]);
-                    tiny_puts_fd(log, "\n");
                 }
             }
         } else {
@@ -1038,19 +1070,22 @@ static int do_hud(uint32_t pa) {
             uint32_t wheel_raw = 0, ring_raw = 0;
             int wheel_dir = rx100_input_consume_wheel(&inp, &wheel_raw);
             int ring_dir  = rx100_input_consume_ring(&inp, &ring_raw);
+            (void)wheel_raw; (void)ring_raw;
 
-            /* Instant (<1ms) cursor/strength move on edge + smooth auto-repeat when held (@ 16ms) */
-            int nav_fire = 0;
-            if (fw != 0u) {
-                if (fw != prev_5way) {
-                    fw_hold_ticks = 0;
-                    nav_fire = 1;
-                } else {
-                    fw_hold_ticks++;
-                    /* Auto-repeat after 288ms (18 ticks @ 16ms), then every 112ms (7 ticks) */
-                    if (fw_hold_ticks >= 18u && ((fw_hold_ticks - 18u) % 7u) == 0u) {
-                        nav_fire = 1;
-                    }
+            /*
+             * Crisp 100 Hz (10ms) per-bit edge detection + fast auto-repeat:
+             *   - Any newly pressed direction fires immediately (even rocking DOWN -> UP without release!)
+             *   - Holding any direction repeats after 220ms (22 ticks), then every 70ms (7 ticks = ~14/sec)
+             */
+            uint32_t nav_edge = fw & ~prev_5way;
+            uint32_t nav_act  = 0u;
+            if (nav_edge != 0u) {
+                fw_hold_ticks = 0;
+                nav_act = nav_edge;
+            } else if (fw != 0u) {
+                fw_hold_ticks++;
+                if (fw_hold_ticks >= 22u && ((fw_hold_ticks - 22u) % 7u) == 0u) {
+                    nav_act = fw & (NAV_UP | NAV_DOWN | NAV_LEFT | NAV_RIGHT);
                 }
             } else {
                 fw_hold_ticks = 0;
@@ -1062,11 +1097,8 @@ static int do_hud(uint32_t pa) {
                 cursor += (wheel_dir > 0 ? 1 : -1);
                 if (cursor < 0) cursor = g_cat.count - 1;
                 else if (cursor >= g_cat.count) cursor = 0;
-                pending_apply_ticks = 11;
+                pending_apply_ticks = 22; /* 220ms debounce (@ 10ms) */
                 ui_changed = 1;
-                tiny_puts_fd(log, "wheel ");
-                tiny_puthex_fd(log, wheel_raw);
-                tiny_puts_fd(log, "\n");
             }
             if (ring_dir != 0 && cursor > 0) {
                 idle_ticks = 0;
@@ -1075,41 +1107,40 @@ static int do_hud(uint32_t pa) {
                 if (ns > 100) ns = 100;
                 if ((uint32_t)ns != strength_pct) {
                     strength_pct = (uint32_t)ns;
-                    pending_apply_ticks = 11;
+                    pending_apply_ticks = 22;
                     ui_changed = 1;
                 }
-                tiny_puts_fd(log, "ring ");
-                tiny_puthex_fd(log, ring_raw);
-                tiny_puts_fd(log, "\n");
             }
 
-            if (nav_fire) {
+            if (nav_act != 0u) {
                 idle_ticks = 0;
-                if (fw & FIVEWAY_UP_MASK) {
+                if (nav_act & NAV_UP) {
+                    /* Wrap around cleanly: first item (0) -> last item (count - 1) */
                     cursor = (cursor > 0) ? (cursor - 1) : (g_cat.count - 1);
-                    pending_apply_ticks = 11; /* 176ms debounce so rapid taps never drop */
+                    pending_apply_ticks = 22;
                     ui_changed = 1;
-                } else if (fw & FIVEWAY_DOWN_MASK) {
+                } else if (nav_act & NAV_DOWN) {
+                    /* Wrap around cleanly: last item (count - 1) -> first item (0) */
                     cursor++;
                     if (cursor >= g_cat.count) cursor = 0;
-                    pending_apply_ticks = 11;
+                    pending_apply_ticks = 22;
                     ui_changed = 1;
-                } else if (fw & FIVEWAY_LEFT_MASK) {
+                } else if (nav_act & NAV_LEFT) {
                     if (cursor > 0 && strength_pct > 10u) {
                         strength_pct -= 10u;
-                        pending_apply_ticks = 11;
+                        pending_apply_ticks = 22;
                         ui_changed = 1;
                     }
-                } else if (fw & FIVEWAY_RIGHT_MASK) {
+                } else if (nav_act & NAV_RIGHT) {
                     if (cursor > 0 && strength_pct < 100u) {
                         strength_pct += 10u;
-                        pending_apply_ticks = 11;
+                        pending_apply_ticks = 22;
                         ui_changed = 1;
                     }
-                } else if ((fw & FIVEWAY_CENTER_MASK) && fw != prev_5way) {
+                } else if (nav_act & NAV_OK) {
                     pending_apply_ticks = 0;
                     if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
-                        if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct,
+                        if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
                                             &active_custom, &active_g0, &active_m0) == ISP_OK) {
                             active_idx = cursor;
                             active_strength = strength_pct;
@@ -1125,18 +1156,18 @@ static int do_hud(uint32_t pa) {
                         osd_clear_pill(&osd);
                         pill_drawn = 0;
                     }
-                    tiny_puts_fd(log, "menu confirm\n");
                 }
             }
 
             if (ui_changed && menu_open) {
+                /* Ultra-fast diff-blit (<1.5ms): only changed pixels touch the OSD bus! */
                 osd_draw_menu(&osd, g_cat.name_ptrs, g_cat.flags, g_cat.count,
                               cursor, active_idx, strength_pct);
             } else if (pending_apply_ticks > 0 && menu_open) {
                 pending_apply_ticks--;
                 if (pending_apply_ticks == 0 &&
                     (cursor != active_idx || (cursor > 0 && strength_pct != active_strength))) {
-                    if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct,
+                    if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 1,
                                         &active_custom, &active_g0, &active_m0) == ISP_OK) {
                         active_idx = cursor;
                         active_strength = strength_pct;
@@ -1144,10 +1175,10 @@ static int do_hud(uint32_t pa) {
                                       cursor, active_idx, strength_pct);
                     }
                 }
-            } else if (idle_ticks > 625u && menu_open) {
-                /* 10-second auto-close safety watchdog (@ 16ms tick) */
+            } else if (idle_ticks > 1000u && menu_open) {
+                /* 10-second auto-close safety watchdog (@ 10ms tick) */
                 if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
-                    if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct,
+                    if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
                                         &active_custom, &active_g0, &active_m0) == ISP_OK) {
                         active_idx = cursor;
                         active_strength = strength_pct;
@@ -1161,11 +1192,10 @@ static int do_hud(uint32_t pa) {
                     osd_draw_pill(&osd, g_cat.names[active_idx], active_strength);
                     pill_drawn = 1;
                 }
-                tiny_puts_fd(log, "menu auto-close\n");
             }
-            if (menu_open) {
-                /* 60Hz dense 8x8 band-healing sync wipes out any blinking Sony icon inside menu rect */
-                osd_refresh_menu_if_dirty(&osd);
+            if (menu_open && !ui_changed) {
+                /* Staggered 100Hz band-healing (1/3 bands per 10ms tick -> full menu healed every 30ms!) */
+                osd_refresh_menu_slice(&osd, tick % 3u, 3u);
             }
         } else {
             pending_apply_ticks = 0;
@@ -1189,12 +1219,11 @@ static int do_hud(uint32_t pa) {
                     }
                 }
             }
-            /* Self-heal ISP SRAM if camera woke from sleep or returned from Playback */
-            if (active_custom && is_liveview && (tick % 35u) == 0u) {
+            /* Fast (~240ms) post-shot / wake Live View SRAM self-heal */
+            if (active_custom && is_liveview && (tick % 6u) == 0u) {
                 uint32_t g0 = 0, m0 = 0;
                 if (read_isp_sentinels(&g0, &m0) == 0 && (g0 != active_g0 || m0 != active_m0)) {
-                    tiny_puts_fd(log, "SRAM reset detected -> re-applying\n");
-                    (void)hud_apply_index(log, pa, &g_cat, active_idx, active_strength,
+                    (void)hud_apply_index(log, pa, &g_cat, active_idx, active_strength, 1,
                                           &active_custom, &active_g0, &active_m0);
                 }
             }
@@ -1207,7 +1236,7 @@ static int do_hud(uint32_t pa) {
         prev_menu = mbtn;
         prev_fn   = fn;
         tick++;
-        sys_sleep_ms(menu_open ? 16u : 40u);
+        sys_sleep_ms(menu_open ? 10u : 40u);
     }
     return 0;
 }

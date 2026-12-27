@@ -29,10 +29,10 @@ Operated entirely with one hand in Live View — **without touching Sony's menus
 ### 2. Live Creative Style Menu Watcher (`rx100_isp_test watch`)
 Alternative mode that polls Sony's built-in Creative Style setting (`0x01070175`) via `/usr/bin/bk.elf` and maps each built-in style (`Vivid`, `Portrait`, `Landscape`, `Sunset`, `B&W`) to a custom `.blook` preset (`Standard` restores stock Sony).
 
-### 3. 12 Calibrated Film Simulation Presets (with Hue-Selective 405-Point 3D LUTs)
-All 10 color film presets combine a custom 9-segment Gamma curve, calibrated 3×3 Q10 Color Matrix (pre-composed against the RX100 II's live stock Standard matrix `[1252, -257, 29; -98, 1227, -105; 37, -256, 1244]`), and a **405-point (`5×9×9`) hue-selective hardware 3D LUT** (`0xF4017000`, verified `bad=0` live on RX100 II):
+### 3. 21 Calibrated Film, Cinema & Street Camera Presets (with Hue-Selective 405-Point 3D LUTs)
+All color presets combine a custom 9-segment Gamma curve, calibrated 3×3 Q10 Color Matrix (pre-composed against the RX100 II's live stock Standard matrix `[1252, -257, 29; -98, 1227, -105; 37, -256, 1244]`), and a **405-point (`5×9×9`) hue-selective hardware 3D LUT**:
 
-| Menu # | Slot File | Look Name | Character |
+| Menu # | Preset File | Look Name | Character |
 | :---: | :--- | :--- | :--- |
 | 0 | *(stock)* | **STOCK SONY** | Factory RX100 II color & tone curve |
 | 1 | `slot_08.blook` | **CLASSIC CHROME** | Muted cyan-blues, deep shadows, warm matte highlights |
@@ -47,6 +47,15 @@ All 10 color film presets combine a custom 9-segment Gamma curve, calibrated 3×
 | 10 | `slot_03.blook` | **FUJI PROVIA 100F** | Balanced natural slide film with crisp neutral tone curve |
 | 11 | `slot_12.blook` | **FUJI ACROS 100 BW** | High-contrast monochrome with deep blacks and crisp midtones |
 | 12 | `slot_13.blook` | **ILFORD HP5 WARM** | Classic warm-toned silver-gelatin B&W with open shadows |
+| 13+ | `01_ricoh_gr_positive.blook` | **RICOH GR POSITIVE** | Iconic pocket street look: punchy micro-contrast, deep blacks & cobalt skies |
+| 13+ | `02_leica_classic.blook` | **LEICA CLASSIC** | Refined natural contrast, rich shadows, restrained olive greens, true skin |
+| 13+ | `03_vision3_250d.blook` | **KODAK VISION3 250D** | 35mm cinema daylight stock: buttery highlight roll-off, cool-emerald shadows |
+| 13+ | `04_vision3_500t.blook` | **KODAK VISION3 500T** | Night/cafe cinema tungsten: moody slate shadows & glowing warm lamps |
+| 13+ | `05_cinestill_50d.blook` | **CINESTILL 50D** | Bright-sun / beach daylight: crisp warmth, airy pastel skies |
+| 13+ | `06_agfa_vista_400.blook` | **AGFA VISTA 400** | Nostalgic 2000s travel look: punchy reds & blues, rosy-warm midtones |
+| 13+ | `07_kodak_ultramax_400.blook` | **KODAK ULTRAMAX 400** | Everyday sunny travel all-rounder: golden highlights & vivid blues |
+| 13+ | `08_kodak_trix_400.blook` | **KODAK TRI-X 400 BW** | Gritty photojournalism street B&W: crushed blacks & bold highlight pop |
+| 13+ | `09_polaroid_warm.blook` | **POLAROID WARM FADE** | Lifted milky shadows, vintage teal darks & warm instant-film nostalgia |
 
 ---
 

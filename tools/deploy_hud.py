@@ -76,11 +76,11 @@ def main(argv: list[str] | None = None) -> int:
         adapter.writeFile("/tmp/rx100_isp_test", bin_path.read_bytes())
 
         if not args.skip_looks and looks_dir.is_dir():
-            slots = sorted(looks_dir.glob("slot_*.blook"))
-            if slots:
-                print(f"--- Uploading {len(slots)} film look presets to /tmp/LOOKS ---")
+            blooks = sorted(looks_dir.glob("*.blook"))
+            if blooks:
+                print(f"--- Uploading {len(blooks)} film look presets to /tmp/LOOKS ---")
                 adapter.runShellCommand("mkdir -p /tmp/LOOKS")
-                for p in slots:
+                for p in blooks:
                     adapter.writeFile(f"/tmp/LOOKS/{p.name}", p.read_bytes())
 
         print(f"--- Starting /tmp/rx100_isp_test {args.mode} ---")

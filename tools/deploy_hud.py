@@ -15,6 +15,8 @@ Example:
 from __future__ import annotations
 
 import argparse
+import plistlib
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -23,6 +25,23 @@ TOOLS_DIR = Path(__file__).resolve().parent
 REPO_DIR = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 import bringup  # noqa: E402
+
+
+def unmount_sony_volumes() -> None:
+    """On macOS, cleanly unmount Sony SD/PMHOME volumes so USB mode switching never leaves FAT/exFAT dirty."""
+    if sys.platform != "darwin":
+        return
+    res = subprocess.run(["diskutil", "list", "-plist", "external"], capture_output=True)
+    if res.returncode != 0:
+        return
+    try:
+        data = plistlib.loads(res.stdout)
+    except Exception:
+        return
+    for disk in data.get("WholeDisks", []):
+        info = subprocess.run(["diskutil", "info", f"/dev/{disk}"], capture_output=True, text=True).stdout
+        if any(k in info for k in ("DSC-RX100", "Sony", "PMHOME")):
+            subprocess.run(["diskutil", "unmountDisk", f"/dev/{disk}"], capture_output=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -63,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {bin_path} not found. Run `make` first.", file=sys.stderr)
         return 1
 
+    unmount_sony_volumes()
     with bringup.PmcaSenserAdapter(args.pmca_dir) as adapter:
         if args.stop:
             print("--- Stopping daemon & restoring stock ISP ---")
@@ -91,7 +111,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"--- Live status ({log_path}) ---")
         print(adapter.runShellCommand(f"cat {log_path} 2>/dev/null; echo '=== PS ==='; ps | grep rx100_isp_test | grep -v grep"))
 
-    print("Done! Unplug USB and enjoy shooting.")
+    time.sleep(1.5)
+    unmount_sony_volumes()
+    print("Done! Sony SD volumes cleanly unmounted — safe to unplug USB and shoot.")
     return 0
 
 

@@ -6,7 +6,7 @@ In-camera Fujifilm/Kodak film simulations, custom on-screen HUD & 13-look Film P
 > **Zero Brick Risk (100% RAM-Only):** `rx100_isp_test` never writes to `/system`, `/usr`, or `/setting`. All ISP register patches, OSD overlays, and button hooks live strictly in RAM. **To undo everything and return 100% to factory stock at any time, pull the battery for ~10 seconds** (note: the power switch may only warm-suspend via `warm.mode=2`).
 
 <p align="center">
-  <img src="docs/images/rx100m2_film_picker.jpg" alt="Custom BIONZ LOOKS 13-look Film Picker Menu running live on Sony RX100 II LCD" width="520" />
+  <img src="docs/images/rx100m2_film_picker.jpg" alt="Custom BIONZ LOOKS scrollable Film Picker Menu with 3D LUT badges and Strength bar running live on Sony RX100 II LCD" width="720" />
 </p>
 
 ---
@@ -64,27 +64,80 @@ Deep-dive hardware notes: [`docs/RX100M2_HW_MAP.md`](docs/RX100M2_HW_MAP.md) · 
 
 ---
 
-## Quick Start (Build & Deploy to RX100 II)
+## How to Install / Load on Your RX100 II (Zero-Brick, No Firmware Flashing)
 
-Requires **Python 3.8+**, **[Zig](https://ziglang.org/)** (zero-setup ARMv6 SoftVFP cross-compiler), and [`ma1co/Sony-PMCA-RE`](https://github.com/ma1co/Sony-PMCA-RE) (for USB Service Mode).
+`bionz-looks` does **not** flash or overwrite your camera's firmware (`/system`, `/usr`, or `/setting` are never modified). Instead, it loads over USB Service Mode into live RAM via [`ma1co/Sony-PMCA-RE`](https://github.com/ma1co/Sony-PMCA-RE), stays active across normal power-off/on cycles (`warm.mode=2`), and **completely resets to factory stock if you pull the battery for ~10 seconds**.
 
-### 1. Build & Verify Offline
+### Prerequisites
+1. **Camera:** Sony Cyber-shot **DSC-RX100 II (`DSC-RX100M2`)** running official firmware **v1.10** (check `MENU → Setup → Version`; also compatible with v1.00 CamCore offsets, though v1.10 is recommended — official Sony updater can be fetched/verified with `python3 tools/fetch_firmware.py`).
+2. **Computer (macOS / Linux / Windows):**
+   - **Python 3.8+**
+   - **[Zig](https://ziglang.org/)** (zero-setup ARMv6 SoftVFP cross-compiler — `brew install zig` on macOS)
+   - **`libusb`** (`brew install libusb` on macOS, `sudo apt install libusb-1.0-0` on Ubuntu/Debian)
+   - A good **data-capable micro-USB cable** plugged directly into your computer (avoid unpowered hubs if USB handshake fails).
+
+### Step 1 — Clone `bionz-looks` & `Sony-PMCA-RE`
 ```bash
-make          # Cross-compile ARMv6 binaries, verify ELF constraints, and build 12 film looks
-make test     # Run unit tests (and optional Unicorn ARMv6 emulation suite)
+git clone https://github.com/geongeorge/bionz-looks.git
+git clone https://github.com/ma1co/Sony-PMCA-RE.git
+
+# Set up Python venv for Sony-PMCA-RE USB access
+python3 -m venv .pmca-venv
+.pmca-venv/bin/pip install -r Sony-PMCA-RE/requirements.txt pyusb
 ```
 
-### 2. Deploy to RX100 II over USB (One Command)
-Put your RX100 II in **USB Connection: Mass Storage**, plug in USB, and run:
+### Step 2 — Build the ARMv6 Binary & 12 Film Presets
 ```bash
-sudo python3 tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE
+cd bionz-looks
+make          # Cross-compiles ARMv6 binary, verifies ELF constraints, builds 12 film looks
+make test     # Runs offline compiler, color-math & optional Unicorn emulation tests
 ```
-This stops any previous instance, uploads `build/rx100_isp_test` and all 12 `build/LOOKS/slot_*.blook` presets to `/tmp/`, and launches the Custom HUD & Film Picker daemon. Unplug USB and start shooting!
 
-- Switch to Creative Style watcher mode: `sudo python3 tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --mode watch`
-- Stop daemon & restore factory stock: `sudo python3 tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --stop`
+### Step 3 — Prepare Your RX100 II
+On the camera:
+1. Go to **`MENU → Setup (Toolbox) → USB Connection`** and set it to **`Mass Storage`**.
+2. Set your **Mode Dial** to **`P`**, **`A`**, **`S`**, or **`M`** *(avoid `Superior Auto / iAuto+`, which uses multi-frame indoor stacking)*.
+3. Set **`Creative Style`** to **`Standard`** (neutral baseline for all film looks).
+4. Power the camera **ON** and plug the micro-USB cable into your computer (wait until `"USB Mode / Mass Storage"` appears on the LCD).
 
-> **Tip:** Set your RX100 II Mode Dial to **`P`**, **`A`**, **`S`**, or **`M`** (not `Superior Auto / iAuto+`) and Creative Style to **`Standard`** for single-frame shutter response and neutral base colors.
+### Step 4 — Deploy to the Camera (One Command)
+From inside `bionz-looks/`:
+```bash
+sudo ../.pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE
+```
+What this does (~10 seconds):
+1. Opens a temporary USB Service Mode shell via `Sony-PMCA-RE` (never touches firmware flash).
+2. Verifies `av-cam.bin`'s `ORIL` magic and all four 32-byte ISP writer signatures before touching anything.
+3. Uploads `build/rx100_isp_test` and all 12 calibrated `slot_*.blook` presets to `/tmp/LOOKS`.
+4. Launches the **Custom On-Screen HUD & Film Picker** daemon (`rx100_isp_test hud`).
+
+When you see **`Done! Unplug USB and enjoy shooting.`**, unplug the USB cable:
+- **Short-tap `?`** → instant **Quick Shift** to the next film look + top HUD pill.
+- **Hold `?` (~0.4s)** → opens the **BIONZ LOOKS** scrollable Film Picker Menu (`Up/Down` or Rear Wheel = scroll look, `Left/Right` or Front Lens Ring = Strength `10%–100%`, `OK` = confirm, `?` = close).
+
+### Re-Launching After a Battery Swap (~3 Seconds)
+Normal power-off keeps `bionz-looks` running in RAM (`warm.mode=2`). If you pull the battery to swap cells, your `/tmp/LOOKS` presets stay stored on `/dev/nflasha7`, so you can restart in ~3 seconds with:
+```bash
+sudo ../.pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --skip-looks
+```
+
+### Adding Unlimited Custom `.cube` Film Looks via SD Card
+Compile any `.cube` 3D LUT into a 2,144-byte `.blook` file and copy it into a **`LOOKS/`** folder at the root of your SD card:
+```bash
+python3 tools/cube_to_blook.py cube my_portra.cube -o /Volumes/YOUR_SD/LOOKS/my_portra.blook --name "MY PORTRA"
+```
+Every time you **hold `?`** on the camera, `bionz-looks` automatically scans `/mnt/LOOKS` on your SD card and adds your custom looks with a cyan `SD` badge (up to 48 looks total).
+
+### Other Modes & Uninstalling / Resetting to Factory Stock
+- **Use built-in Creative Style menu instead of HUD:**
+  ```bash
+  sudo ../.pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --mode watch
+  ```
+- **Stop daemon & restore stock ISP over USB:**
+  ```bash
+  sudo ../.pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --stop
+  ```
+- **Instant hardware reset (no computer needed):** Unplug USB and **pull the battery for ~10 seconds** — the camera boots 100% factory stock.
 
 ---
 

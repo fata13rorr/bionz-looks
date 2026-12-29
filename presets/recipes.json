@@ -29,129 +29,71 @@
     "name": "Fuji Velvia 50",
     "creative_style_slot": 2,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.22, "lift": 0.0, "highlight_rolloff": 0.03, "power": 1.04 },
-    "matrix_q10": [1190, -110, -56, -74, 1170, -72, -38, -96, 1158],
-    "lut3d_tune": {
-      "cb_gain": 1.08, "cr_gain": 1.10, "shadow_cb": 3, "shadow_cr": 1, "highlight_cb": -2, "highlight_cr": 2,
-      "hue_tweaks": [
-        { "angle_deg": -20, "width_deg": 55, "sat_gain": 1.12, "hue_shift_deg": 4, "luma_shift": -4 },
-        { "angle_deg": -145, "width_deg": 60, "sat_gain": 1.10, "hue_shift_deg": -6, "luma_shift": -3 }
-      ]
-    }
+    "gamma": { "contrast": 1.26, "lift": 0.0, "highlight_rolloff": 0.02, "power": 1.08 },
+    "matrix_q10": [1390, -314, -32, -90, 1124, -30, -95, -320, 1480]
   },
   {
     "name": "Fuji Provia 100F",
     "creative_style_slot": 3,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.09, "lift": 0.006, "highlight_rolloff": 0.04, "power": 1.01 },
-    "matrix_q10": [1055, -25, -6, -18, 1048, -6, -12, -24, 1060],
-    "lut3d_tune": {
-      "cb_gain": 1.03, "cr_gain": 1.03, "shadow_cb": 1, "shadow_cr": 0, "highlight_cb": -1, "highlight_cr": 1
-    }
+    "gamma": { "contrast": 1.10, "lift": 0.0, "highlight_rolloff": 0.02, "power": 1.00 },
+    "matrix_q10": [1104, -73, -7, -22, 1053, -7, -22, -75, 1141]
   },
   {
     "name": "Fuji Pro 400H",
     "creative_style_slot": 4,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.02, "lift": 0.028, "highlight_rolloff": 0.095, "power": 0.94 },
-    "matrix_q10": [975, 48, 1, -18, 1018, 42, -8, 82, 976],
-    "lut3d_tune": {
-      "cb_gain": 0.96, "cr_gain": 0.94, "shadow_cb": 3, "shadow_cr": -3, "highlight_cb": 4, "highlight_cr": -4,
-      "hue_tweaks": [
-        { "angle_deg": -140, "width_deg": 65, "sat_gain": 0.90, "hue_shift_deg": -10, "luma_shift": 4 }
-      ]
-    }
+    "gamma": { "contrast": 0.94, "lift": 0.05, "highlight_rolloff": 0.05, "power": 0.84 },
+    "matrix_q10": [875, 98, 10, 32, 1032, 11, 32, 215, 828]
   },
   {
     "name": "CineStill 800T",
     "creative_style_slot": 5,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.22, "lift": 0.022, "highlight_rolloff": 0.075, "power": 1.03 },
-    "matrix_q10": [1090, -72, -33, -42, 1030, 32, -24, 62, 1048],
-    "lut3d_tune": {
-      "cb_gain": 1.02, "cr_gain": 1.05, "shadow_cb": 9, "shadow_cr": -7, "highlight_cb": -6, "highlight_cr": 7,
-      "hue_tweaks": [
-        { "angle_deg": 110, "width_deg": 55, "sat_gain": 1.15, "hue_shift_deg": -6, "luma_shift": 3 }
-      ]
-    }
+    "gamma": { "contrast": 1.20, "lift": 0.03, "highlight_rolloff": 0.05, "power": 1.00 },
+    "matrix_q10": [972, -64, -7, -22, 992, 54, -25, -85, 1298]
   },
   {
     "name": "Kodak Gold 200",
     "creative_style_slot": 6,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.12, "lift": 0.020, "highlight_rolloff": 0.075, "power": 0.98 },
-    "matrix_q10": [1105, 18, -58, 10, 1032, -16, -34, 48, 938],
-    "lut3d_tune": {
-      "cb_gain": 1.00, "cr_gain": 1.04, "shadow_cb": -3, "shadow_cr": 2, "highlight_cb": -7, "highlight_cr": 4,
-      "hue_tweaks": [
-        { "angle_deg": 165, "width_deg": 60, "sat_gain": 1.10, "hue_shift_deg": -8, "luma_shift": 2 }
-      ]
-    }
+    "gamma": { "contrast": 1.10, "lift": 0.02, "highlight_rolloff": 0.05, "power": 0.95 },
+    "matrix_q10": [1165, -29, -10, -27, 1080, -9, -21, -70, 910]
   },
   {
     "name": "Kodak Portra 400",
     "creative_style_slot": 7,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.07, "lift": 0.024, "highlight_rolloff": 0.090, "power": 0.96 },
-    "matrix_q10": [1062, 34, -58, 12, 1006, 12, -26, 60, 956],
-    "lut3d_tune": {
-      "cb_gain": 0.97, "cr_gain": 0.98, "shadow_cb": 2, "shadow_cr": 1, "highlight_cb": -5, "highlight_cr": 3,
-      "hue_tweaks": [
-        { "angle_deg": 135, "width_deg": 55, "sat_gain": 0.96, "hue_shift_deg": 4, "luma_shift": 3 },
-        { "angle_deg": -145, "width_deg": 60, "sat_gain": 0.88, "hue_shift_deg": -8, "luma_shift": 2 }
-      ]
-    }
+    "gamma": { "contrast": 0.98, "lift": 0.03, "highlight_rolloff": 0.06, "power": 0.88 },
+    "matrix_q10": [935, 161, 10, 26, 989, 9, 24, 79, 819]
   },
   {
     "name": "Fuji Classic Chrome",
     "creative_style_slot": 8,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.20, "lift": 0.028, "highlight_rolloff": 0.080, "power": 1.03 },
-    "matrix_q10": [885, 125, 14, -36, 952, 108, 16, 112, 896],
-    "lut3d_tune": {
-      "cb_gain": 0.90, "cr_gain": 0.88, "shadow_cb": 3, "shadow_cr": -2, "highlight_cb": -4, "highlight_cr": 2,
-      "hue_tweaks": [
-        { "angle_deg": -20, "width_deg": 60, "sat_gain": 0.86, "hue_shift_deg": -12, "luma_shift": -6 },
-        { "angle_deg": -140, "width_deg": 60, "sat_gain": 0.82, "hue_shift_deg": -6, "luma_shift": -3 }
-      ]
-    }
+    "gamma": { "contrast": 1.24, "lift": 0.022, "highlight_rolloff": 0.08, "power": 1.10 },
+    "matrix_q10": [703, 273, 28, 83, 862, 79, 83, 278, 663]
   },
   {
     "name": "Fuji Classic Cuban Neg",
     "creative_style_slot": 9,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.24, "lift": 0.030, "highlight_rolloff": 0.100, "power": 1.02 },
-    "matrix_q10": [1095, -8, -22, -18, 995, 38, 12, 82, 846],
-    "lut3d_tune": {
-      "cb_gain": 0.95, "cr_gain": 1.04, "shadow_cb": 2, "shadow_cr": 4, "highlight_cb": -7, "highlight_cr": 5,
-      "hue_tweaks": [
-        { "angle_deg": -20, "width_deg": 60, "sat_gain": 0.88, "hue_shift_deg": -14, "luma_shift": -5 },
-        { "angle_deg": 115, "width_deg": 55, "sat_gain": 1.12, "hue_shift_deg": 6, "luma_shift": -3 }
-      ]
-    }
+    "gamma": { "contrast": 1.30, "lift": 0.03, "highlight_rolloff": 0.09, "power": 1.14 },
+    "matrix_q10": [1003, 131, 13, 34, 968, 12, 27, 187, 585]
   },
   {
     "name": "Fuji Eterna Cinema",
     "creative_style_slot": 10,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 0.94, "lift": 0.034, "highlight_rolloff": 0.115, "power": 1.01 },
-    "matrix_q10": [835, 138, 51, 32, 922, 70, 48, 134, 842],
-    "lut3d_tune": {
-      "cb_gain": 0.86, "cr_gain": 0.88, "shadow_cb": 4, "shadow_cr": -4, "highlight_cb": -3, "highlight_cr": 1
-    }
+    "gamma": { "contrast": 0.82, "lift": 0.05, "highlight_rolloff": 0.12, "power": 1.06 },
+    "matrix_q10": [641, 320, 32, 100, 910, 34, 98, 330, 596]
   },
   {
     "name": "Kodachrome 64",
     "creative_style_slot": 11,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.22, "lift": 0.008, "highlight_rolloff": 0.055, "power": 1.04 },
-    "matrix_q10": [1175, -55, -78, -28, 1068, -26, -42, 30, 990],
-    "lut3d_tune": {
-      "cb_gain": 1.00, "cr_gain": 1.06, "shadow_cb": 4, "shadow_cr": -2, "highlight_cb": -4, "highlight_cr": 3,
-      "hue_tweaks": [
-        { "angle_deg": 110, "width_deg": 50, "sat_gain": 1.16, "hue_shift_deg": -4, "luma_shift": -5 }
-      ]
-    }
+    "gamma": { "contrast": 1.32, "lift": 0.0, "highlight_rolloff": 0.03, "power": 1.12 },
+    "matrix_q10": [1292, -160, -16, 8, 1010, -14, -40, -135, 1117]
   },
   {
     "name": "Fuji Acros 100 B&W",
@@ -172,96 +114,56 @@
     "name": "RICOH GR POSITIVE",
     "creative_style_slot": null,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.24, "lift": 0.004, "highlight_rolloff": 0.045, "power": 1.04 },
-    "matrix_q10": [1135, -62, -49, -46, 1110, -40, -34, -54, 1112],
-    "lut3d_tune": {
-      "cb_gain": 1.04, "cr_gain": 1.06, "shadow_cb": 3, "shadow_cr": -1, "highlight_cb": -2, "highlight_cr": 2,
-      "hue_tweaks": [
-        { "angle_deg": -20, "width_deg": 55, "sat_gain": 1.08, "hue_shift_deg": 2, "luma_shift": -6 },
-        { "angle_deg": -145, "width_deg": 55, "sat_gain": 1.08, "hue_shift_deg": -4, "luma_shift": -3 }
-      ]
-    }
+    "gamma": { "contrast": 1.42, "lift": 0.0, "highlight_rolloff": 0.02, "power": 1.02 },
+    "matrix_q10": [1134, -128, -13, -39, 1076, -13, -42, -142, 1290]
   },
   {
     "filename": "02_leica_classic.blook",
     "name": "LEICA CLASSIC",
     "creative_style_slot": null,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.15, "lift": 0.008, "highlight_rolloff": 0.065, "power": 1.02 },
-    "matrix_q10": [1045, 18, -39, -14, 1022, 16, 12, 26, 986],
-    "lut3d_tune": {
-      "cb_gain": 0.96, "cr_gain": 0.98, "shadow_cb": 2, "shadow_cr": 0, "highlight_cb": -2, "highlight_cr": 1,
-      "hue_tweaks": [
-        { "angle_deg": -145, "width_deg": 60, "sat_gain": 0.88, "hue_shift_deg": -5, "luma_shift": -4 }
-      ]
-    }
+    "gamma": { "contrast": 1.24, "lift": 0.0, "highlight_rolloff": 0.05, "power": 1.22 },
+    "matrix_q10": [896, 134, 14, 39, 972, 13, 37, 125, 811]
   },
   {
     "filename": "03_vision3_250d.blook",
     "name": "KODAK VISION3 250D",
     "creative_style_slot": null,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.06, "lift": 0.022, "highlight_rolloff": 0.105, "power": 0.98 },
-    "matrix_q10": [1052, 24, -46, -12, 1028, 12, -16, 48, 984],
-    "lut3d_tune": {
-      "cb_gain": 0.98, "cr_gain": 1.00, "shadow_cb": 3, "shadow_cr": -3, "highlight_cb": -5, "highlight_cr": 3,
-      "hue_tweaks": [
-        { "angle_deg": 135, "width_deg": 55, "sat_gain": 0.98, "hue_shift_deg": 3, "luma_shift": 2 }
-      ]
-    }
+    "gamma": { "contrast": 0.90, "lift": 0.03, "highlight_rolloff": 0.10, "power": 0.98 },
+    "matrix_q10": [847, 161, 16, 50, 954, 71, 43, 145, 734]
   },
   {
     "filename": "04_vision3_500t.blook",
     "name": "KODAK VISION3 500T",
     "creative_style_slot": null,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.14, "lift": 0.020, "highlight_rolloff": 0.095, "power": 1.01 },
-    "matrix_q10": [1038, -28, -22, -26, 1014, 36, -18, 52, 1032],
-    "lut3d_tune": {
-      "cb_gain": 1.00, "cr_gain": 1.02, "shadow_cb": 7, "shadow_cr": -5, "highlight_cb": -5, "highlight_cr": 5,
-      "hue_tweaks": [
-        { "angle_deg": 115, "width_deg": 55, "sat_gain": 1.08, "hue_shift_deg": -4, "luma_shift": 2 }
-      ]
-    }
+    "gamma": { "contrast": 0.92, "lift": 0.045, "highlight_rolloff": 0.10, "power": 1.06 },
+    "matrix_q10": [660, 219, 22, 76, 890, 89, 83, 279, 785]
   },
   {
     "filename": "05_cinestill_50d.blook",
     "name": "CINESTILL 50D",
     "creative_style_slot": null,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.10, "lift": 0.016, "highlight_rolloff": 0.075, "power": 0.96 },
-    "matrix_q10": [1088, 12, -52, -4, 1038, -10, -24, 34, 1018],
-    "lut3d_tune": {
-      "cb_gain": 1.02, "cr_gain": 1.02, "shadow_cb": 1, "shadow_cr": 0, "highlight_cb": -5, "highlight_cr": 3,
-      "hue_tweaks": [
-        { "angle_deg": -20, "width_deg": 60, "sat_gain": 0.96, "hue_shift_deg": -6, "luma_shift": 3 }
-      ]
-    }
+    "gamma": { "contrast": 1.06, "lift": 0.01, "highlight_rolloff": 0.02, "power": 0.84 },
+    "matrix_q10": [1176, -92, -9, -26, 1059, -9, -26, -86, 1116]
   },
   {
     "filename": "06_agfa_vista_400.blook",
     "name": "AGFA VISTA 400",
     "creative_style_slot": null,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.16, "lift": 0.018, "highlight_rolloff": 0.065, "power": 1.00 },
-    "matrix_q10": [1140, -32, -52, -32, 1045, -15, -28, -12, 1098],
-    "lut3d_tune": {
-      "cb_gain": 1.04, "cr_gain": 1.08, "shadow_cb": 2, "shadow_cr": 2, "highlight_cb": -4, "highlight_cr": 4,
-      "hue_tweaks": [
-        { "angle_deg": 110, "width_deg": 55, "sat_gain": 1.14, "hue_shift_deg": -4, "luma_shift": -2 }
-      ]
-    }
+    "gamma": { "contrast": 1.18, "lift": 0.012, "highlight_rolloff": 0.04, "power": 1.00 },
+    "matrix_q10": [1400, -230, -23, -59, 1072, -20, -62, -209, 1315]
   },
   {
     "filename": "07_kodak_ultramax_400.blook",
     "name": "KODAK ULTRAMAX 400",
     "creative_style_slot": null,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.15, "lift": 0.016, "highlight_rolloff": 0.065, "power": 0.99 },
-    "matrix_q10": [1118, 10, -68, -8, 1048, -22, -32, -28, 1096],
-    "lut3d_tune": {
-      "cb_gain": 1.05, "cr_gain": 1.05, "shadow_cb": 1, "shadow_cr": 1, "highlight_cb": -6, "highlight_cr": 4
-    }
+    "gamma": { "contrast": 1.16, "lift": 0.01, "highlight_rolloff": 0.03, "power": 0.92 },
+    "matrix_q10": [1402, -269, -27, -76, 1157, -26, -64, -214, 1159]
   },
   {
     "filename": "08_kodak_trix_400.blook",
@@ -276,10 +178,7 @@
     "name": "POLAROID WARM FADE",
     "creative_style_slot": null,
     "precompose_stock_standard": true,
-    "gamma": { "contrast": 1.04, "lift": 0.048, "highlight_rolloff": 0.115, "power": 0.96 },
-    "matrix_q10": [1035, 55, -48, 8, 1015, 18, -12, 85, 920],
-    "lut3d_tune": {
-      "cb_gain": 0.92, "cr_gain": 0.94, "shadow_cb": 4, "shadow_cr": -6, "highlight_cb": -6, "highlight_cr": 4
-    }
+    "gamma": { "contrast": 0.82, "lift": 0.095, "highlight_rolloff": 0.14, "power": 0.92 },
+    "matrix_q10": [827, 253, 26, 72, 968, 25, 56, 253, 510]
   }
 ]

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Offline verification tests for cube_to_blook.py and RX100 II `.blook` v2 format."""
 
+import itertools
 import json
+import math
 import pathlib
 import struct
 import sys
@@ -136,6 +138,97 @@ class TestCubeToBlookV2(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 ctb.CubeLUT.from_file(p)
             self.assertIn(":2:", str(ctx.exception))
+
+    def test_color_recipes_distinct_gamma_matrix_and_monotonic(self) -> None:
+        """Every color film preset must be monotonic and perceptually distinct (mean dE76 >= 5.0)."""
+        specs = json.loads((ROOT / "presets" / "recipes.json").read_text(encoding="utf-8"))
+        color_specs = [
+            s for s in specs
+            if not s["name"].startswith("Test")
+            and "B&W" not in s["name"]
+            and "BW" not in s["name"]
+        ]
+        self.assertGreaterEqual(len(color_specs), 18)
+
+        # 26-patch ColorChecker + daylight scene chart (sRGB 0..255)
+        patches = [
+            (115, 82, 68), (204, 150, 130), (98, 122, 157), (87, 108, 67),
+            (133, 128, 177), (103, 189, 170), (214, 126, 44), (80, 91, 166),
+            (193, 90, 99), (94, 60, 108), (157, 188, 64), (224, 163, 46),
+            (56, 61, 150), (70, 148, 73), (175, 54, 60), (231, 199, 31),
+            (187, 86, 149), (8, 133, 161), (236, 236, 234), (200, 200, 200),
+            (160, 160, 160), (122, 122, 121), (85, 85, 85), (40, 40, 40),
+            (140, 180, 215), (175, 165, 150),
+        ]
+        knots_11 = [k * 2048.0 for k in ctb.gamma_knot_inputs(ctb.STOCK_GAMMA_SEG_COUNTS)]
+        stock_g = ctb.STOCK_GAMMA_CURVE_96
+
+        # Unique monotone prefix of stock gamma for inversion
+        uniq_y, uniq_x = [], []
+        for x, y in zip(knots_11, stock_g):
+            if not uniq_y or y > uniq_y[-1]:
+                uniq_y.append(float(y))
+                uniq_x.append(x)
+
+        def interp1(val: float, xs, ys) -> float:
+            if val <= xs[0]:
+                return ys[0]
+            if val >= xs[-1]:
+                return ys[-1]
+            for i in range(len(xs) - 1):
+                if xs[i] <= val <= xs[i + 1]:
+                    dx = xs[i + 1] - xs[i]
+                    t = 0.0 if dx == 0.0 else (val - xs[i]) / dx
+                    return ys[i] + t * (ys[i + 1] - ys[i])
+            return ys[-1]
+
+        def srgb_to_lab(rgb):
+            lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+            x = (0.4124 * lin[0] + 0.3576 * lin[1] + 0.1805 * lin[2]) / 0.9505
+            y = (0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]) / 1.0000
+            z = (0.0193 * lin[0] + 0.1192 * lin[1] + 0.9505 * lin[2]) / 1.0890
+            f = [v ** (1.0 / 3.0) if v > 0.008856 else 7.787 * v + 16.0 / 116.0 for v in (x, y, z)]
+            return (116.0 * f[1] - 16.0, 500.0 * (f[0] - f[1]), 200.0 * (f[1] - f[2]))
+
+        lin_patches = [
+            tuple(interp1(c / 255.0 * 1023.0, uniq_y, uniq_x) for c in p)
+            for p in patches
+        ]
+
+        rendered_lab = {}
+        for spec in color_specs:
+            look = ctb.make_parametric_recipe(spec, self.scatter)
+            g = look["gamma"]
+            for i in range(len(g) - 1):
+                self.assertLessEqual(g[i], g[i + 1], f"Non-monotonic gamma in {spec['name']} at knot {i}")
+            m = [v / 1024.0 for v in spec["matrix_q10"]]
+            labs = []
+            for r, gr, b in lin_patches:
+                ro = ctb.clamp(m[0] * r + m[1] * gr + m[2] * b, 0.0, 2047.0)
+                go = ctb.clamp(m[3] * r + m[4] * gr + m[5] * b, 0.0, 2047.0)
+                bo = ctb.clamp(m[6] * r + m[7] * gr + m[8] * b, 0.0, 2047.0)
+                srgb = (
+                    interp1(ro, knots_11, g) / 1023.0,
+                    interp1(go, knots_11, g) / 1023.0,
+                    interp1(bo, knots_11, g) / 1023.0,
+                )
+                labs.append(srgb_to_lab(srgb))
+            rendered_lab[spec["name"]] = labs
+
+        min_de = 999.0
+        min_pair = None
+        for a, b in itertools.combinations(rendered_lab, 2):
+            de = sum(
+                math.sqrt((la[0] - lb[0]) ** 2 + (la[1] - lb[1]) ** 2 + (la[2] - lb[2]) ** 2)
+                for la, lb in zip(rendered_lab[a], rendered_lab[b])
+            ) / len(patches)
+            if de < min_de:
+                min_de = de
+                min_pair = (a, b)
+            self.assertGreaterEqual(
+                de, 5.0, f"Color looks too similar: {a!r} vs {b!r} mean dE76 = {de:.2f} < 5.0"
+            )
+        self.assertIsNotNone(min_pair)
 
 
 if __name__ == "__main__":

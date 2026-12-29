@@ -151,6 +151,7 @@ def main(argv: list[str] | None = None) -> int:
                 adapter.runShellCommand("mkdir -p /tmp/LOOKS")
                 for p in blooks:
                     adapter.writeFile(f"/tmp/LOOKS/{p.name}", p.read_bytes())
+                adapter.runShellCommand("sync")
 
         if args.install_persist:
             print("--- Installing cold-boot persistence (/tmp/bionz_bin/im.elf + /setting/env.txt) ---")

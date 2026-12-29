@@ -1,6 +1,6 @@
 # bionz-looks
 
-In-camera Fujifilm/Kodak film simulations, custom on-screen HUD & 13-look Film Picker menu, and custom `.cube` LUT compiler for **Sony CXD4132 (BIONZ)** cameras — **verified live on Sony Cyber-shot DSC-RX100 II (`DSC-RX100M2`, firmware v1.10)**.
+In-camera Fujifilm/Kodak/Leica/Ricoh film simulations, custom on-screen HUD & 22-look Film Picker menu, and custom `.cube` LUT compiler for **Sony CXD4132 (BIONZ)** cameras — **verified live on Sony Cyber-shot DSC-RX100 II (`DSC-RX100M2`, firmware v1.10)**.
 
 > **Status: Verified Live on Hardware (Live View LCD + 20MP JPEGs, `bad=0`).**
 > **Zero Brick Risk (100% RAM-Only):** `rx100_isp_test` never writes to `/system`, `/usr`, or `/setting`. All ISP register patches, OSD overlays, and button hooks live strictly in RAM. **To undo everything and return 100% to factory stock at any time, pull the battery for ~10 seconds** (note: the power switch may only warm-suspend via `warm.mode=2`).
@@ -29,8 +29,8 @@ Operated entirely with one hand in Live View — **without touching Sony's menus
 ### 2. Live Creative Style Menu Watcher (`rx100_isp_test watch`)
 Alternative mode that polls Sony's built-in Creative Style setting (`0x01070175`) via `/usr/bin/bk.elf` and maps each built-in style (`Vivid`, `Portrait`, `Landscape`, `Sunset`, `B&W`) to a custom `.blook` preset (`Standard` restores stock Sony).
 
-### 3. 21 Calibrated Film, Cinema & Street Camera Presets (with Hue-Selective 405-Point 3D LUTs)
-All color presets combine a custom 9-segment Gamma curve, calibrated 3×3 Q10 Color Matrix (pre-composed against the RX100 II's live stock Standard matrix `[1252, -257, 29; -98, 1227, -105; 37, -256, 1244]`), and a **405-point (`5×9×9`) hue-selective hardware 3D LUT**:
+### 3. 21 Calibrated Film, Cinema & Street Camera Presets
+All 18 color looks + 3 B&W looks combine a calibrated 9-segment Gamma curve and a 3×3 Q10 Color Matrix (pre-composed against the RX100 II's live stock Standard matrix `[1252, -257, 29; -98, 1227, -105; 37, -256, 1244]`), verified by an automated perceptual separation test (mean ΔE76 ≥ 5.2, median 16.6 across all 153 color pairs) so every shot—from Shot #1 to Shot #1,000—matches Live View identically without hardware 3D LUT capture-latch dropouts:
 
 | Menu # | Preset File | Look Name | Character |
 | :---: | :--- | :--- | :--- |
@@ -95,11 +95,11 @@ python3 -m venv .pmca-venv
 .pmca-venv/bin/pip install -r Sony-PMCA-RE/requirements.txt pyusb
 ```
 
-### Step 2 — Build the ARMv6 Binary & 12 Film Presets
+### Step 2 — Build the ARMv6 Binary & 21 Film Presets
 ```bash
 cd bionz-looks
-make          # Cross-compiles ARMv6 binary, verifies ELF constraints, builds 12 film looks
-make test     # Runs offline compiler, color-math & optional Unicorn emulation tests
+make          # Cross-compiles ARMv6 binaries, verifies ELF constraints, builds 21 film looks
+make test     # Runs offline compiler, ΔE separation, color-math & optional Unicorn emulation tests
 ```
 
 ### Step 3 — Prepare Your RX100 II
@@ -114,13 +114,13 @@ From inside `bionz-looks/`:
 ```bash
 sudo ../.pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE
 ```
-What this does (~10 seconds):
-1. Opens a temporary USB Service Mode shell via `Sony-PMCA-RE` (never touches firmware flash).
+What this does (~10–20 seconds):
+1. Cleanly unmounts Sony USB volumes on macOS and opens a temporary USB Service Mode shell via `Sony-PMCA-RE` (never touches firmware flash).
 2. Verifies `av-cam.bin`'s `ORIL` magic and all four 32-byte ISP writer signatures before touching anything.
-3. Uploads `build/rx100_isp_test` and all 12 calibrated `slot_*.blook` presets to `/tmp/LOOKS`.
-4. Launches the **Custom On-Screen HUD & Film Picker** daemon (`rx100_isp_test hud`).
+3. Uploads `build/rx100_isp_test` and all 21 calibrated `.blook` presets to `/tmp/LOOKS` and calls `sync`.
+4. Launches the **Custom On-Screen HUD & Film Picker** daemon (`rx100_isp_test hud`) and cleanly unmounts the SD card.
 
-When you see **`Done! Unplug USB and enjoy shooting.`**, unplug the USB cable:
+When you see **`Done! Sony SD volumes cleanly unmounted — safe to unplug USB and shoot.`**, unplug the USB cable:
 - **Short-tap `?`** → instant **Quick Shift** to the next film look + top HUD pill.
 - **Hold `?` (~0.4s)** → opens the **BIONZ LOOKS** scrollable Film Picker Menu (`Up/Down` or Rear Wheel = scroll look, `Left/Right` or Front Lens Ring = Strength `10%–100%`, `OK` = confirm, `?` = close).
 
@@ -221,6 +221,7 @@ bionz-looks/
 │   ├── osd_hud.h                   # Zero-flicker 640×480 RGBA4444 shadow-buffer HUD & 60 Hz band-heal
 │   ├── rx100_input.h               # VIPT-cache-coherent InfraInput button reader & per-key inhibitor
 │   ├── rx100_isp_test.c            # Standalone static ARMv6 CLI, HUD picker & Creative Style watcher
+│   ├── bionz_im_launcher.c         # Tiny 1.4 KB static ARMv6 im.elf cold-boot wrapper (SD kill switch)
 │   ├── bionz_looks.c               # Experimental 2-segment LD_PRELOAD `.so` (do not stage persistently)
 │   ├── sonyld_2seg.ld              # 2-PT_LOAD linker script required by Sony's /lib/libsonyld.so
 │   └── libsonydl_stub.c            # Link-time stub for DT_NEEDED libsonydl.so
@@ -232,7 +233,7 @@ bionz-looks/
 │   ├── fetch_firmware.py           # Official Sony CDN v1.10 downloader, SHA-256 verifier & UFU carver
 │   ├── check_elf.py                # Build-time ELF verifier (2 PT_LOAD, DT_HASH, lazy bind, SoftVFP)
 │   └── data/rx100m2_scatter.json   # 405-entry 8-bank hardware 3D LUT scatter map
-├── presets/recipes.json            # 12 calibrated film simulation looks + 4 hardware test presets
+├── presets/recipes.json            # 21 calibrated film simulation looks + 4 hardware test presets
 └── tests/
     ├── test_cube_to_blook.py       # Compiler, companding & color-math tests
     ├── test_preview_blook.py       # `.blook` decoder & preview renderer tests

@@ -988,8 +988,11 @@ static int do_hud(uint32_t pa, int boot_wait) {
     uint32_t prev_5way = rx100_input_read_nav(&inp);
     uint32_t prev_play = rx100_input_status(&inp, KSLOT_PLAY);
     uint32_t prev_s1   = rx100_input_status(&inp, KSLOT_S1);
+    uint32_t prev_s2   = rx100_input_status(&inp, KSLOT_S2);
+    uint32_t prev_mov  = rx100_input_status(&inp, KSLOT_MOVIE);
     uint32_t prev_menu = rx100_input_status(&inp, KSLOT_MENU);
     uint32_t prev_fn   = rx100_input_status(&inp, KSLOT_FN);
+    uint32_t auto_review_ticks = 0;
     uint32_t del_hold_ticks = 0;
     int del_hold_fired = (prev_del != 0u) ? 1 : 0; /* require clean release if held on startup */
     uint32_t fw_hold_ticks = 0;
@@ -1042,41 +1045,106 @@ static int do_hud(uint32_t pa, int boot_wait) {
         uint32_t fw   = rx100_input_read_nav(&inp);
         uint32_t play = rx100_input_status(&inp, KSLOT_PLAY);
         uint32_t s1   = rx100_input_status(&inp, KSLOT_S1);
+        uint32_t s2   = rx100_input_status(&inp, KSLOT_S2);
+        uint32_t mov  = rx100_input_status(&inp, KSLOT_MOVIE);
         uint32_t mbtn = rx100_input_status(&inp, KSLOT_MENU);
         uint32_t fn   = rx100_input_status(&inp, KSLOT_FN);
 
-        /* Track Playback vs Live View so Trash works normally in Gallery */
+        /*
+         * Track Playback & Post-Shot Auto Review preview so ?/Trash ALWAYS deletes in preview/gallery!
+         *   - Pressing Play inside Sony MENU/UI (is_liveview==0) ALWAYS enters Playback (never toggles!)
+         *   - Pressing Play in Live View/Playback toggles cleanly between Shooting and Playback
+         *   - Pressing Fn in Playback does NOT exit Playback (Fn = Send to Smartphone on RX100 II!)
+         *   - Full shutter capture (S2) disarms ? for ~3.6s so ? deletes during Auto Review preview
+         *   - Half-shutter (S1) or Movie exits Playback/Auto Review back to Live View
+         */
         if (play && !prev_play) {
-            in_playback = !in_playback;
+            in_playback = is_liveview ? !in_playback : 1;
+            auto_review_ticks = 0u;
             if (menu_open) {
-                menu_open = 0;
-                osd_clear_menu(&osd);
-                rx100_input_set_menu_inhibit(&inp, 0u);
-            }
-        }
-        if ((s1 && !prev_s1) || (fn && !prev_fn)) {
-            in_playback = 0;
-            if (menu_open) {
+                if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
+                    if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
+                                        &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                        active_idx = cursor;
+                        active_strength = strength_pct;
+                    }
+                }
+                pending_apply_ticks = 0;
                 menu_open = 0;
                 osd_clear_menu(&osd);
                 rx100_input_set_menu_inhibit(&inp, 0u);
                 save_last_look(active_idx, active_strength);
             }
         }
-        if (mbtn && !prev_menu && menu_open) {
+        if (s2 && !prev_s2) {
+            in_playback = 0;
+            auto_review_ticks = 90u; /* ~3.6s (@ 40ms): let ?/Trash delete during Auto Review preview */
+            if (menu_open) {
+                if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
+                    if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
+                                        &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                        active_idx = cursor;
+                        active_strength = strength_pct;
+                    }
+                }
+                pending_apply_ticks = 0;
+                menu_open = 0;
+                osd_clear_menu(&osd);
+                rx100_input_set_menu_inhibit(&inp, 0u);
+                save_last_look(active_idx, active_strength);
+            }
+        }
+        if ((s1 && !prev_s1) || (mov && !prev_mov)) {
+            in_playback = 0;
+            if (!s2 && auto_review_ticks > 0u && auto_review_ticks < 82u) {
+                /* Fresh half-press after capture dismisses Auto Review back to Live View */
+                auto_review_ticks = 0u;
+            }
+            if (menu_open) {
+                if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
+                    if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
+                                        &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                        active_idx = cursor;
+                        active_strength = strength_pct;
+                    }
+                }
+                pending_apply_ticks = 0;
+                menu_open = 0;
+                osd_clear_menu(&osd);
+                rx100_input_set_menu_inhibit(&inp, 0u);
+                save_last_look(active_idx, active_strength);
+            }
+        }
+        if (((fn && !prev_fn) || (mbtn && !prev_menu)) && menu_open) {
+            if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
+                if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
+                                    &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                    active_idx = cursor;
+                    active_strength = strength_pct;
+                }
+            }
+            pending_apply_ticks = 0;
             menu_open = 0;
             osd_clear_menu(&osd);
             rx100_input_set_menu_inhibit(&inp, 0u);
             save_last_look(active_idx, active_strength);
         }
+        if (auto_review_ticks > 0u) {
+            if (!is_liveview) {
+                /* Opaque Delete confirmation dialog opened during Auto Review -> stay disarmed */
+                if (auto_review_ticks < 20u) auto_review_ticks = 20u;
+            } else {
+                auto_review_ticks--;
+            }
+        }
 
-        /* Only inhibit ?/Trash in Live View shooting mode so it opens our picker cleanly */
-        int armed = (is_liveview && !in_playback) ? 1 : 0;
+        /* Only inhibit ?/Trash in Live View shooting mode so Trash works in Playback & Auto Review */
+        int armed = (is_liveview && !in_playback && auto_review_ticks == 0u) ? 1 : 0;
         if (armed != prev_armed) {
             prev_armed = armed;
             tiny_puts_fd(log, armed ? "armed=1 (lv)\n" : "armed=0 (");
             if (!armed) {
-                tiny_puts_fd(log, in_playback ? "pb)\n" : "ui)\n");
+                tiny_puts_fd(log, in_playback ? "pb)\n" : (auto_review_ticks ? "ar)\n" : "ui)\n"));
             }
         }
         if (armed) {
@@ -1088,22 +1156,35 @@ static int do_hud(uint32_t pa, int boot_wait) {
             rx100_input_set_inhibit(&inp, KSLOT_DELETE, 0u);
             if (menu_open) {
                 menu_open = 0;
+                osd_clear_menu(&osd);
                 rx100_input_set_menu_inhibit(&inp, 0u);
             }
-            if (pill_drawn) pill_drawn = 0;
+            if (pill_drawn) {
+                if (is_liveview) osd_clear_pill(&osd);
+                pill_drawn = 0;
+            }
         }
 
         /*
          * ?/Trash button in Live View:
-         *   - When menu is OPEN: any press closes the menu.
+         *   - When menu is OPEN: confirms highlighted look & closes cleanly (never resets!).
          *   - When menu is CLOSED:
          *       * Short tap (<360ms): QUICK SHIFT to next film look + update top HUD pill!
          *       * Hold (>=360ms):     Rescan /mnt/LOOKS & open scrollable Film Picker Menu!
          */
-        if (is_liveview && !in_playback) {
+        if (armed) {
             if (menu_open) {
                 if (del && !prev_del) {
+                    pending_apply_ticks = 0;
+                    if (cursor != active_idx || (cursor > 0 && strength_pct != active_strength)) {
+                        if (hud_apply_index(log, pa, &g_cat, cursor, strength_pct, 0,
+                                            &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                            active_idx = cursor;
+                            active_strength = strength_pct;
+                        }
+                    }
                     menu_open = 0;
+                    pending_restore_idx = 0;
                     osd_clear_menu(&osd);
                     rx100_input_set_menu_inhibit(&inp, 0u);
                     if (active_idx > 0 && active_idx < g_cat.count) {
@@ -1113,7 +1194,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
                         osd_clear_pill(&osd);
                         pill_drawn = 0;
                     }
-                    del_hold_fired = 1; /* ignore release */
+                    del_hold_fired = 1; /* ignore release so closing menu never Quick-Shifts */
                     save_last_look(active_idx, active_strength);
                     tiny_puts_fd(log, "menu close\n");
                 }
@@ -1314,7 +1395,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
             pending_apply_ticks = 0;
             fw_hold_ticks = 0;
             /* Keep compact top-center pill rock-solid without flicker */
-            if (is_liveview && !in_playback) {
+            if (armed) {
                 if (active_idx > 0 && active_idx < g_cat.count) {
                     if (!pill_drawn) {
                         osd_draw_pill(&osd, g_cat.names[active_idx], active_strength);
@@ -1333,7 +1414,7 @@ static int do_hud(uint32_t pa, int boot_wait) {
                 }
             }
             /* Auto-restore last confirmed look once Live View settles after cold boot */
-            if (pending_restore_idx > 0 && is_liveview && !in_playback) {
+            if (pending_restore_idx > 0 && armed) {
                 if (restore_delay_ticks > 0) {
                     restore_delay_ticks--;
                 } else {
@@ -1368,6 +1449,8 @@ static int do_hud(uint32_t pa, int boot_wait) {
         prev_5way = fw;
         prev_play = play;
         prev_s1   = s1;
+        prev_s2   = s2;
+        prev_mov  = mov;
         prev_menu = mbtn;
         prev_fn   = fn;
         tick++;

@@ -137,6 +137,20 @@ python3 tools/cube_to_blook.py cube my_portra.cube -o /Volumes/YOUR_SD/LOOKS/my_
 ```
 Every time you **hold `?`** on the camera, `bionz-looks` automatically scans `/mnt/LOOKS` on your SD card and adds your custom looks with a cyan `SD` badge (up to 48 looks total).
 
+### Optional: Permanent Cold-Boot Persistence (Survives Power-Off, Battery Pull & SD Swap)
+By default, `deploy_hud.py` runs 100% in RAM (pulling the battery resets to stock). If you want `bionz-looks` to **auto-start automatically on every boot** and remember your last selected look & strength:
+```bash
+sudo ../.pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --install-persist
+```
+How it works safely (no `LD_PRELOAD`, USB recovery `sen.elf` stays untouched):
+- Switches `/setting/kemco.txt` from `warm.mode=2` → `warm.mode=0` and runs Sony's official `wbi_drop` (first backing up stock `kemco.txt` and `/dev/nflasha5` header to `../dumps/setting_backup/`).
+- Installs a tiny 1.4 KB static ARMv6 wrapper at `/tmp/bionz_bin/im.elf` via `/setting/env.txt` `PATH` (`dmode = 3`) that spawns `/tmp/rx100_isp_test hud-boot` and immediately `execve()`s stock `/usr/bin/im.elf`.
+- **Physical SD-card kill switch:** Create an empty file `LOOKS/DISABLE` (or `BIONZ_DISABLE` at SD root) to boot 100% stock without a computer.
+- **One-command full uninstall (restores factory stock + fast WBI boot):**
+  ```bash
+  sudo ../.pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --uninstall-persist
+  ```
+
 ### Other Modes & Uninstalling / Resetting to Factory Stock
 - **Use built-in Creative Style menu instead of HUD:**
   ```bash
@@ -176,7 +190,8 @@ python3 tools/fetch_firmware.py -o firmware_v110
 
 | Subcommand | Description |
 | :--- | :--- |
-| `hud [avcam_pa]` | Launch Custom On-Screen HUD & 13-Look Film Picker daemon (`/tmp/bionz_hud.log`) |
+| `hud [avcam_pa]` | Launch Custom On-Screen HUD & Film Picker daemon (`/tmp/bionz_hud.log`) |
+| `hud-boot [avcam_pa]` | Cold-boot HUD mode (waits up to 30s for `im.elf`/OSD/DDR, restores last confirmed look) |
 | `watch [avcam_pa]` | Launch built-in Creative Style menu watcher daemon (`/tmp/bionz_watch.log`) |
 | `stop [avcam_pa]` | Stop running daemon, release all key inhibits, clear OSD, and restore stock ISP |
 | `probe-ddr [avcam_pa]` | Read-only check of `av-cam.bin` `ORIL` header + 4 × 32-byte writer signatures |

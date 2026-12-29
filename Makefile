@@ -9,7 +9,7 @@ BUILD_DIR := build
 
 .PHONY: all clean test presets verify-elf
 
-all: $(BUILD_DIR)/rx100_isp_test $(BUILD_DIR)/bionz_looks.so verify-elf presets
+all: $(BUILD_DIR)/rx100_isp_test $(BUILD_DIR)/bionz_im_launcher $(BUILD_DIR)/bionz_looks.so verify-elf presets
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -23,14 +23,18 @@ $(BUILD_DIR)/libsonydl.so: src/libsonydl_stub.c | $(BUILD_DIR)
 $(BUILD_DIR)/rx100_isp_test: src/rx100_isp_test.c src/isp_engine.h src/osd_hud.h src/rx100_input.h src/linux_eabi_sys.h include/blook_format.h include/cxd4132_isp.h | $(BUILD_DIR)
 	$(ZIG) cc -target $(ARM_TGT) -mcpu=$(ARM_CPU) $(CFLAGS) -nostdlib -static -Wl,--build-id=none -o $@ src/rx100_isp_test.c
 
+# Tiny static ARMv6 im.elf wrapper for cold-boot persistence (no LD_PRELOAD, SD kill switch)
+$(BUILD_DIR)/bionz_im_launcher: src/bionz_im_launcher.c src/linux_eabi_sys.h | $(BUILD_DIR)
+	$(ZIG) cc -target $(ARM_TGT) -mcpu=$(ARM_CPU) $(CFLAGS) -nostdlib -static -Wl,--build-id=none -o $@ src/bionz_im_launcher.c
+
 # Zero-libc LD_PRELOAD shared object: 2 PT_LOAD (RX+RW), SysV DT_HASH, lazy binding, DT_NEEDED libsonydl.so
 $(BUILD_DIR)/bionz_looks.so: src/bionz_looks.c src/sonyld_2seg.ld $(BUILD_DIR)/libsonydl.so src/isp_engine.h src/linux_eabi_sys.h include/blook_format.h include/cxd4132_isp.h | $(BUILD_DIR)
 	$(ZIG) cc -target $(ARM_TGT) -mcpu=$(ARM_CPU) $(CFLAGS) -nostdlib -shared -fPIC \
 	  -Wl,-z,norelro -Wl,-z,lazy -Wl,--hash-style=sysv -Wl,--build-id=none \
 	  -Wl,-T,src/sonyld_2seg.ld -L$(BUILD_DIR) -lsonydl -o $@ src/bionz_looks.c
 
-verify-elf: $(BUILD_DIR)/rx100_isp_test $(BUILD_DIR)/bionz_looks.so
-	$(PYTHON) tools/check_elf.py $(BUILD_DIR)/rx100_isp_test $(BUILD_DIR)/bionz_looks.so
+verify-elf: $(BUILD_DIR)/rx100_isp_test $(BUILD_DIR)/bionz_im_launcher $(BUILD_DIR)/bionz_looks.so
+	$(PYTHON) tools/check_elf.py $(BUILD_DIR)/rx100_isp_test $(BUILD_DIR)/bionz_looks.so $(BUILD_DIR)/bionz_im_launcher
 
 presets: | $(BUILD_DIR)
 	$(PYTHON) tools/cube_to_blook.py recipes presets/recipes.json -o $(BUILD_DIR)/LOOKS

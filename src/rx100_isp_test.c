@@ -26,6 +26,7 @@
 #define WATCH_LOG_PATH    "/tmp/bionz_watch.log"
 #define WATCH_PID_PATH    "/tmp/bionz_watch.pid"
 #define HUD_LOG_PATH      "/tmp/bionz_hud.log"
+#define LAST_LOOK_PATH    "/tmp/bionz_last.txt"
 #define MAX_DETACHED_S    3600u
 
 static const char *const BLOCK_NAMES[ISP_BLK_COUNT] = {
@@ -723,6 +724,15 @@ static void refresh_look_catalog(struct look_catalog *cat) {
     scan_extra_looks_dir(cat, "/tmp/LOOKS", 0);
 }
 
+/* True if main matrix is the boot-default identity [1024,0,0, 0,1024,0, 0,0,1024] (uncalibrated!) */
+static int is_identity_main_matrix(const struct isp_snapshot *s) {
+    int32_t m[9];
+    for (int i = 0; i < 9; i++) {
+        if (isp_decode_main((uint32_t)s->matrix_main[i], &m[i]) != 0) return 1;
+    }
+    return (m[1] == 0 && m[2] == 0 && m[3] == 0 && m[5] == 0 && m[6] == 0 && m[7] == 0) ? 1 : 0;
+}
+
 static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
                            int idx, uint32_t strength_pct, int quiet_log,
                            int *out_custom, uint32_t *out_g0, uint32_t *out_m0) {
@@ -759,13 +769,22 @@ static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
         /* Ultra-fast RAM-cached swap (~3-5ms, zero NAND I/O, zero 50ms/60ms sleeps!) */
         rc = isp_fast_swap_blook_strength(pa, blk, &g_live_stock, strength_pct);
     } else {
-        /* First apply of session: capture settled live stock snapshot & persist once */
+        /* First apply of session: capture settled live stock snapshot & reject boot-identity matrix! */
         struct isp_snapshot scratch;
         (void)load_best_stock_snap(&g_live_stock);
         rc = isp_take_stock_snapshot(pa, &g_live_stock, &scratch, 0u);
+        if (rc == ISP_OK && is_identity_main_matrix(&g_live_stock)) {
+            /* Cold-boot ISP hasn't loaded real Bayer color matrix yet — use saved Standard stock if valid, else retry */
+            if (load_snapshot_file(STOCK_STD_PATH, &g_live_stock) == 0 && !is_identity_main_matrix(&g_live_stock)) {
+                tiny_puts_fd(log, "live mat was identity -> using stock_std\n");
+            } else {
+                tiny_puts_fd(log, "live mat still identity -> deferring apply\n");
+                return ISP_ERR_IMPLAUSIBLE;
+            }
+        }
         if (rc == ISP_OK) {
             g_live_stock_valid = 1;
-            if (!g_stock_saved_nand) {
+            if (!g_stock_saved_nand && !is_identity_main_matrix(&g_live_stock)) {
                 (void)save_snapshot_file(STOCK_SNAP_PATH, &g_live_stock);
                 g_stock_saved_nand = 1;
             }
@@ -793,19 +812,83 @@ static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
     return rc;
 }
 
-static int do_hud(uint32_t pa) {
-    int states[ISP_BLK_COUNT];
-    int code = do_probe_ddr(1, pa, states);
-    if (code != 0) return code;
+static void save_last_look(int idx, uint32_t strength_pct) {
+    int fd = (int)sys_open(LAST_LOOK_PATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, 0644);
+    if (fd < 0) return;
+    tiny_putdec_fd(fd, (uint32_t)(idx < 0 ? 0 : idx));
+    tiny_puts_fd(fd, " ");
+    tiny_putdec_fd(fd, strength_pct);
+    tiny_puts_fd(fd, "\n");
+    sys_close(fd);
+}
 
-    /* Preflight input + OSD discovery in foreground so errors report immediately */
+static int load_last_look(int *out_idx, uint32_t *out_str) {
+    int fd = (int)sys_open(LAST_LOOK_PATH, SYS_O_RDONLY, 0);
+    if (fd < 0) return -1;
+    char buf[32];
+    long n = sys_read(fd, buf, sizeof(buf) - 1u);
+    sys_close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    int i = 0;
+    while (i < n && (buf[i] == ' ' || buf[i] == '\t')) i++;
+    int s0 = i;
+    while (i < n && buf[i] >= '0' && buf[i] <= '9') i++;
+    if (i == s0) return -1;
+    buf[i] = '\0';
+    uint32_t idx_u = 0, str_u = 100u;
+    if (parse_uint(buf + s0, 10u, &idx_u) != 0) return -1;
+    if (i + 1 < n) {
+        int j = i + 1;
+        while (j < n && (buf[j] == ' ' || buf[j] == '\t')) j++;
+        int s1 = j;
+        while (j < n && buf[j] >= '0' && buf[j] <= '9') j++;
+        if (j > s1) {
+            buf[j] = '\0';
+            if (parse_uint(buf + s1, 10u, &str_u) != 0) str_u = 100u;
+        }
+    }
+    if (str_u < 10u || str_u > 100u) str_u = 100u;
+    *out_idx = (int)idx_u;
+    *out_str = str_u;
+    return 0;
+}
+
+static int do_hud(uint32_t pa, int boot_wait) {
+    int states[ISP_BLK_COUNT];
+    int code = 0;
     struct rx100_input_ctx pre_inp;
-    int irc = rx100_input_open(&pre_inp);
-    if (irc != 0) {
-        tiny_puts_fd(2, "ERROR: InfraInput discovery failed rc=");
-        tiny_putdec_fd(2, (uint32_t)(-irc));
-        tiny_puts_fd(2, "\n");
-        return 1;
+    int irc = -1;
+
+    if (boot_wait) {
+        /* Cold-boot startup: wait patiently up to 30s for av-cam DDR + im.elf + OSD */
+        for (int attempt = 0; attempt < 60; attempt++) {
+            code = do_probe_ddr(1, pa, states);
+            if (code == 0) {
+                irc = rx100_input_open(&pre_inp);
+                if (irc == 0 && pre_inp.fb_pa[0] != 0u) break;
+                if (irc == 0) rx100_input_close(&pre_inp);
+                irc = -1;
+            }
+            sys_sleep_ms(500u);
+        }
+        if (code != 0) return code;
+        if (irc != 0) {
+            tiny_puts_fd(2, "ERROR: boot-wait timed out waiting for im.elf/OSD\n");
+            return 1;
+        }
+    } else {
+        code = do_probe_ddr(1, pa, states);
+        if (code != 0) return code;
+
+        /* Preflight input + OSD discovery in foreground so errors report immediately */
+        irc = rx100_input_open(&pre_inp);
+        if (irc != 0) {
+            tiny_puts_fd(2, "ERROR: InfraInput discovery failed rc=");
+            tiny_putdec_fd(2, (uint32_t)(-irc));
+            tiny_puts_fd(2, "\n");
+            return 1;
+        }
     }
     uint32_t fb0_pa = pre_inp.fb_pa[0] ? pre_inp.fb_pa[0] : OSD_DEF_FB0_PA;
     uint32_t fb1_pa = pre_inp.fb_pa[1] ? pre_inp.fb_pa[1] : OSD_DEF_FB1_PA;
@@ -880,6 +963,26 @@ static int do_hud(uint32_t pa) {
     uint32_t active_strength = 100u;
     int active_custom = 0;
     uint32_t active_g0 = 0, active_m0 = 0;
+
+    /* Restore user's last confirmed film look automatically once Live View settles */
+    int pending_restore_idx = 0;
+    uint32_t pending_restore_str = 100u;
+    int restore_delay_ticks = 0;
+    int restore_retries = 0;
+    if (load_last_look(&pending_restore_idx, &pending_restore_str) == 0 &&
+        pending_restore_idx > 0 && pending_restore_idx < g_cat.count) {
+        restore_delay_ticks = 50; /* ~2.0s after Live View first arms so Sony finishes loading color matrix */
+        restore_retries = 6;
+        cursor = pending_restore_idx;
+        strength_pct = pending_restore_str;
+        tiny_puts_fd(log, "queued restore idx=");
+        tiny_putdec_fd(log, (uint32_t)pending_restore_idx);
+        tiny_puts_fd(log, " str=");
+        tiny_putdec_fd(log, pending_restore_str);
+        tiny_puts_fd(log, "%\n");
+    } else {
+        pending_restore_idx = 0;
+    }
 
     uint32_t prev_del  = rx100_input_status(&inp, KSLOT_DELETE);
     uint32_t prev_5way = rx100_input_read_nav(&inp);
@@ -957,12 +1060,14 @@ static int do_hud(uint32_t pa) {
                 menu_open = 0;
                 osd_clear_menu(&osd);
                 rx100_input_set_menu_inhibit(&inp, 0u);
+                save_last_look(active_idx, active_strength);
             }
         }
         if (mbtn && !prev_menu && menu_open) {
             menu_open = 0;
             osd_clear_menu(&osd);
             rx100_input_set_menu_inhibit(&inp, 0u);
+            save_last_look(active_idx, active_strength);
         }
 
         /* Only inhibit ?/Trash in Live View shooting mode so it opens our picker cleanly */
@@ -1009,6 +1114,7 @@ static int do_hud(uint32_t pa) {
                         pill_drawn = 0;
                     }
                     del_hold_fired = 1; /* ignore release */
+                    save_last_look(active_idx, active_strength);
                     tiny_puts_fd(log, "menu close\n");
                 }
             } else {
@@ -1046,12 +1152,14 @@ static int do_hud(uint32_t pa) {
                     }
                 } else if (prev_del && !del_hold_fired) {
                     /* Short tap released -> instant QUICK SHIFT to next look! */
+                    pending_restore_idx = 0;
                     int next_idx = active_idx + 1;
                     if (next_idx >= g_cat.count) next_idx = 0;
                     if (hud_apply_index(log, pa, &g_cat, next_idx, strength_pct, 0,
                                         &active_custom, &active_g0, &active_m0) == ISP_OK) {
                         active_idx = next_idx;
                         active_strength = strength_pct;
+                        save_last_look(active_idx, active_strength);
                     }
                     osd_draw_pill(&osd, g_cat.names[active_idx],
                                   (active_idx == 0) ? 100u : active_strength);
@@ -1147,8 +1255,10 @@ static int do_hud(uint32_t pa) {
                         }
                     }
                     menu_open = 0;
+                    pending_restore_idx = 0;
                     osd_clear_menu(&osd);
                     rx100_input_set_menu_inhibit(&inp, 0u);
+                    save_last_look(active_idx, active_strength);
                     if (active_idx > 0) {
                         osd_draw_pill(&osd, g_cat.names[active_idx], active_strength);
                         pill_drawn = 1;
@@ -1160,9 +1270,10 @@ static int do_hud(uint32_t pa) {
             }
 
             if (ui_changed && menu_open) {
-                /* Ultra-fast diff-blit (<1.5ms): only changed pixels touch the OSD bus! */
+                /* Ultra-fast diff-blit (<1.5ms) + instant full-height heal of any Sony icon */
                 osd_draw_menu(&osd, g_cat.name_ptrs, g_cat.flags, g_cat.count,
                               cursor, active_idx, strength_pct);
+                osd_refresh_menu_if_dirty(&osd);
             } else if (pending_apply_ticks > 0 && menu_open) {
                 pending_apply_ticks--;
                 if (pending_apply_ticks == 0 &&
@@ -1185,17 +1296,19 @@ static int do_hud(uint32_t pa) {
                     }
                 }
                 pending_apply_ticks = 0;
+                pending_restore_idx = 0;
                 menu_open = 0;
                 osd_clear_menu(&osd);
                 rx100_input_set_menu_inhibit(&inp, 0u);
+                save_last_look(active_idx, active_strength);
                 if (active_idx > 0) {
                     osd_draw_pill(&osd, g_cat.names[active_idx], active_strength);
                     pill_drawn = 1;
                 }
             }
             if (menu_open && !ui_changed) {
-                /* Staggered 100Hz band-healing (1/3 bands per 10ms tick -> full menu healed every 30ms!) */
-                osd_refresh_menu_slice(&osd, tick % 3u, 3u);
+                /* Full-height instant band-healing (zero horizontal tearing/glitching, <0.15ms when clean) */
+                osd_refresh_menu_if_dirty(&osd);
             }
         } else {
             pending_apply_ticks = 0;
@@ -1216,6 +1329,28 @@ static int do_hud(uint32_t pa) {
                         pill_drawn = 0;
                     } else {
                         osd_refresh_pill_if_dirty(&osd);
+                    }
+                }
+            }
+            /* Auto-restore last confirmed look once Live View settles after cold boot */
+            if (pending_restore_idx > 0 && is_liveview && !in_playback) {
+                if (restore_delay_ticks > 0) {
+                    restore_delay_ticks--;
+                } else {
+                    if (hud_apply_index(log, pa, &g_cat, pending_restore_idx, pending_restore_str, 0,
+                                        &active_custom, &active_g0, &active_m0) == ISP_OK) {
+                        active_idx = pending_restore_idx;
+                        active_strength = pending_restore_str;
+                        cursor = active_idx;
+                        strength_pct = active_strength;
+                        osd_draw_pill(&osd, g_cat.names[active_idx], active_strength);
+                        pill_drawn = 1;
+                        pending_restore_idx = 0;
+                    } else if (restore_retries > 0) {
+                        restore_retries--;
+                        restore_delay_ticks = 25; /* retry in 1.0s */
+                    } else {
+                        pending_restore_idx = 0;
                     }
                 }
             }
@@ -1394,6 +1529,7 @@ static int usage(const char *err) {
         "  rx100_isp_test restore    [avcam_pa_hex]\n"
         "  rx100_isp_test watch      [avcam_pa_hex]\n"
         "  rx100_isp_test hud        [avcam_pa_hex]\n"
+        "  rx100_isp_test hud-boot   [avcam_pa_hex]\n"
         "  rx100_isp_test stop       [avcam_pa_hex]\n"
         "  rx100_isp_test run-detached-noop <delay_s> <duration_s>\n"
         "  rx100_isp_test run-detached <file.blook> <delay_s> <duration_s> [avcam_pa_hex]\n");
@@ -1414,7 +1550,7 @@ int main_c(int argc, char **argv) {
     /* Index of the optional trailing [avcam_pa_hex]; 0 = command does not take one */
     int pa_idx = (str_eq(cmd, "probe-ddr") || str_eq(cmd, "probe-mmio") ||
                   str_eq(cmd, "restore") || str_eq(cmd, "watch") ||
-                  str_eq(cmd, "hud") || str_eq(cmd, "stop")) ? 2
+                  str_eq(cmd, "hud") || str_eq(cmd, "hud-boot") || str_eq(cmd, "stop")) ? 2
                : str_eq(cmd, "apply") ? 3
                : str_eq(cmd, "run-detached") ? 5 : 0;
     if (pa_idx != 0) {
@@ -1431,7 +1567,8 @@ int main_c(int argc, char **argv) {
     if (str_eq(cmd, "apply"))      return do_apply(argv[2], pa);
     if (str_eq(cmd, "restore"))    return do_restore(pa);
     if (str_eq(cmd, "watch"))      return do_watch(pa);
-    if (str_eq(cmd, "hud"))        return do_hud(pa);
+    if (str_eq(cmd, "hud"))        return do_hud(pa, 0);
+    if (str_eq(cmd, "hud-boot"))   return do_hud(pa, 1);
     if (str_eq(cmd, "stop"))       return do_stop(pa);
     if (str_eq(cmd, "run-detached-noop")) {
         if (argc != 4 || !parse_times(&argv[2], &delay, &duration)) {

@@ -78,8 +78,10 @@ def check_static_exe(path: pathlib.Path) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        print("Usage: check_elf.py <rx100_isp_test> <bionz_looks.so>", file=sys.stderr)
+    if len(sys.argv) not in (3, 4):
+        print("Usage: check_elf.py <rx100_isp_test> <bionz_looks.so> [bionz_im_launcher]", file=sys.stderr)
         sys.exit(2)
     check_static_exe(pathlib.Path(sys.argv[1]))
     check_sonyld_so(pathlib.Path(sys.argv[2]))
+    if len(sys.argv) == 4:
+        check_static_exe(pathlib.Path(sys.argv[3]))

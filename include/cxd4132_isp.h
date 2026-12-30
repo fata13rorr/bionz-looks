@@ -4,21 +4,42 @@
 #include <stdint.h>
 
 /*
- * Sony DSC-RX100M2 (v1.10) — CXD4132 CamCore Color Correction Hardware Map
+ * Sony CXD4132 CamCore Color Correction Hardware Map.
  *
- * Verified from static disassembly of av-cam.bin (ORIL VA 0xC3441000, size 0x627188).
- * Candidate physical base PA 0x83441000 (VA - 0x40000000, inside kemco.txt
- * memrsv=0xFF4000@0x82D90000). Must be confirmed via `rx100_isp_test probe`.
+ * Compile-time targets:
+ *   default                    DSC-RX100M2, firmware v1.10
+ *   -DRX100_TARGET_M1=1        original DSC-RX100 (M1), firmware v1.00
+ *
+ * The two models share the CXD4132 color blocks and most of av-cam, but the
+ * firmware layout is model- and version-specific. The M1 values below were
+ * read back live from an RX100 v1.00 camera (PA 0x83431000, ORIL confirmed)
+ * and checked against that camera's 6.25 MB av-cam dump. Do not mix profiles.
  */
 
-#define RX100M2_AVCAM_DEFAULT_PA  0x83441000u
-#define RX100M2_AVCAM_VA_BASE     0xC3441000u
-#define RX100M2_AVCAM_SIZE        0x00627188u
-#define RX100M2_ORIL_MAGIC        0x4C49524Fu /* "ORIL" at av-cam + 0x04 */
+#if defined(RX100_TARGET_M1)
+#define RX100_AVCAM_DEFAULT_PA    0x83431000u
+#define RX100_AVCAM_VA_BASE       0xC3431000u
+#define RX100_AVCAM_SIZE          0x00640000u
+#define RX100_ORIL_MAGIC          0x4C49524Fu /* "ORIL" at av-cam + 0x04 */
+
+/* kemco.txt: memrsv=0xF80000@0x82D90000 (RX100 v1.00) */
+#define RX100_MEMRSV_START        0x82D90000u
+#define RX100_MEMRSV_END          0x83D10000u
+
+#define RX100_TARGET_NAME         "DSC-RX100 M1 v1.00"
+#else
+/* Sony DSC-RX100M2 (v1.10) — verified live target. */
+#define RX100_AVCAM_DEFAULT_PA    0x83441000u
+#define RX100_AVCAM_VA_BASE       0xC3441000u
+#define RX100_AVCAM_SIZE          0x00627188u
+#define RX100_ORIL_MAGIC          0x4C49524Fu /* "ORIL" at av-cam + 0x04 */
 
 /* kemco.txt reserved DDR range containing av-cam (memrsv=0xFF4000@0x82D90000) */
-#define RX100M2_MEMRSV_START      0x82D90000u
-#define RX100M2_MEMRSV_END        0x83D84000u
+#define RX100_MEMRSV_START        0x82D90000u
+#define RX100_MEMRSV_END          0x83D84000u
+
+#define RX100_TARGET_NAME         "DSC-RX100M2 v1.10"
+#endif
 
 /* CamCore CC MMIO Base (physical) */
 #define CXD4132_CC_BASE           0xF4000000u
@@ -61,18 +82,68 @@ static const struct cxd4132_lut_bank CXD4132_LUT3D_BANKS[8] = {
 };
 
 /* Offsets of av-cam.bin hardware writer functions from av-cam base */
-#define RX100M2_OFF_GAMMA_WRITER       0x00344F94u /* VA 0xC3785F94 */
-#define RX100M2_OFF_MAT_MAIN_WRITER    0x001385F4u /* VA 0xC35795F4 */
-#define RX100M2_OFF_MAT_LV_WRITER      0x00137388u /* VA 0xC3578388 */
-#define RX100M2_OFF_LUT3D_CTRL_WRITER  0x00061D8Cu /* VA 0xC34A2D8C */
-#define RX100M2_OFF_LUT3D_WRITER       0x00061DF8u /* VA 0xC34A2DF8 */
+#if defined(RX100_TARGET_M1)
+#define RX100_OFF_GAMMA_WRITER         0x0035FD80u /* VA 0xC3790D80 */
+#define RX100_OFF_MAT_MAIN_WRITER      0x00277D3Cu /* VA 0xC36A8D3C */
+#define RX100_OFF_MAT_LV_WRITER        0x00276AD4u /* VA 0xC36A7AD4 */
+#define RX100_OFF_LUT3D_CTRL_WRITER    0x000C1314u /* VA 0xC34F2314 */
+#define RX100_OFF_LUT3D_WRITER         0x000C1380u /* VA 0xC34F2380; M1 LUT change entry */
+#else
+#define RX100_OFF_GAMMA_WRITER         0x00344F94u /* VA 0xC3785F94 */
+#define RX100_OFF_MAT_MAIN_WRITER      0x001385F4u /* VA 0xC35795F4 */
+#define RX100_OFF_MAT_LV_WRITER        0x00137388u /* VA 0xC3578388 */
+#define RX100_OFF_LUT3D_CTRL_WRITER    0x00061D8Cu /* VA 0xC34A2D8C */
+#define RX100_OFF_LUT3D_WRITER         0x00061DF8u /* VA 0xC34A2DF8 */
+#endif
 
 /* Atomic 16-bit Thumb `bx lr` instruction (little-endian 0x70 0x47 -> 0x4770) */
 #define THUMB_BX_LR_U16 0x4770u
 
-/* Exact 32-byte safety signatures from DSC-RX100M2 v1.10 av-cam.bin */
+/* Exact 32-byte safety signatures for the selected target's av-cam.bin */
 #define WRITER_SIG_LEN 32u
 
+#if defined(RX100_TARGET_M1)
+static const uint8_t SIG_GAMMA_WRITER[WRITER_SIG_LEN] = {
+    0x10, 0xb5, 0x01, 0x68, 0xff, 0x22, 0x04, 0x46,
+    0x07, 0x48, 0x81, 0x32, 0x79, 0xf6, 0xf0, 0xfc,
+    0x60, 0x68, 0x06, 0x4c, 0x0e, 0xc8, 0x0e, 0xc4,
+    0x0e, 0xc8, 0x0e, 0xc4, 0x0e, 0xc8, 0x0e, 0xc4,
+};
+
+static const uint8_t SIG_MAT_MAIN_WRITER[WRITER_SIG_LEN] = {
+    0x11, 0x49, 0x02, 0x78, 0x0a, 0x60, 0x42, 0x78,
+    0x4a, 0x60, 0x82, 0x78, 0x8a, 0x60, 0x04, 0x22,
+    0x82, 0x5e, 0xca, 0x60, 0x06, 0x22, 0x82, 0x5e,
+    0x0a, 0x61, 0x08, 0x22, 0x82, 0x5e, 0x4a, 0x61,
+};
+
+static const uint8_t SIG_MAT_LV_WRITER[WRITER_SIG_LEN] = {
+    0x9f, 0x49, 0x10, 0xb4, 0x8b, 0x68, 0x04, 0x88,
+    0x9e, 0x4a, 0xe4, 0x04, 0x13, 0x40, 0xe4, 0x08,
+    0x23, 0x43, 0x8b, 0x60, 0x8b, 0x68, 0x44, 0x88,
+    0x5b, 0x0b, 0xe4, 0x04, 0x5b, 0x03, 0xe4, 0x0c,
+};
+
+static const uint8_t SIG_LUT3D_CTRL_WRITER[WRITER_SIG_LEN] = {
+    0x01, 0x78, 0x01, 0x29, 0x08, 0xd0, 0x01, 0x7a,
+    0x01, 0x29, 0x05, 0xd0, 0x41, 0x7a, 0x01, 0x29,
+    0x02, 0xd0, 0x81, 0x7a, 0x01, 0x29, 0x02, 0xd1,
+    0x61, 0x4a, 0x04, 0x21, 0x11, 0x60, 0x61, 0x49,
+};
+
+/*
+ * M1 v1.00's 3D-LUT change entry (VA 0xC34F2380). It sets WEN and uses the
+ * same bank-address table as the M2 writer. Bundled presets do not set
+ * BLOOK_HAS_LUT3D; this signature is checked during snapshot validation and
+ * only patched for an explicit 3D-LUT look (experimental on M1).
+ */
+static const uint8_t SIG_LUT3D_WRITER[WRITER_SIG_LEN] = {
+    0xf0, 0xb5, 0x91, 0xb0, 0x07, 0x46, 0x00, 0x78,
+    0x00, 0x28, 0x02, 0xd0, 0x01, 0x20, 0x11, 0xb0,
+    0xf0, 0xbd, 0x4b, 0x48, 0x09, 0xad, 0x5e, 0xc8,
+    0x5e, 0xc5, 0x01, 0xae, 0x0e, 0xc8, 0x49, 0x48,
+};
+#else
 static const uint8_t SIG_GAMMA_WRITER[WRITER_SIG_LEN] = {
     0x10, 0xb5, 0x01, 0x68, 0xff, 0x22, 0x04, 0x46,
     0x07, 0x48, 0x81, 0x32, 0xce, 0xf6, 0x50, 0xf8,
@@ -107,5 +178,6 @@ static const uint8_t SIG_LUT3D_WRITER[WRITER_SIG_LEN] = {
     0x00, 0x26, 0x2d, 0x32, 0xb1, 0xf1, 0x1a, 0xf9,
     0x61, 0x68, 0x27, 0x48, 0xf0, 0x22, 0xff, 0x31,
 };
+#endif
 
 #endif /* CXD4132_ISP_H */

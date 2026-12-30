@@ -45,7 +45,7 @@ def unmount_sony_volumes() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Deploy bionz-looks HUD/watcher to RX100 II over USB.")
+    ap = argparse.ArgumentParser(description="Deploy bionz-looks HUD/watcher to RX100 over USB.")
     ap.add_argument(
         "--pmca-dir",
         type=Path,
@@ -55,8 +55,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--build-dir",
         type=Path,
-        default=REPO_DIR / "build",
-        help="Path to bionz-looks build directory (default: ./build)",
+        default=None,
+        help="Path to bionz-looks build directory (default: build/ or build-rx100m1/)",
+    )
+    ap.add_argument(
+        "--target",
+        choices=("rx100m2", "rx100m1"),
+        default="rx100m2",
+        help="Camera target (default: rx100m2; original DSC-RX100 v1.00 uses rx100m1)",
     )
     ap.add_argument(
         "--mode",
@@ -92,6 +98,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
+    if args.build_dir is None:
+        args.build_dir = REPO_DIR / (
+            "build-rx100m1" if args.target == "rx100m1" else "build"
+        )
+    if args.install_persist and args.target == "rx100m1":
+        print("ERROR: --install-persist is not verified for RX100 M1; use RAM-only deploy.",
+              file=sys.stderr)
+        return 1
+
     bin_path = args.build_dir / "rx100_isp_test"
     launcher_path = args.build_dir / "bionz_im_launcher"
     looks_dir = args.build_dir / "LOOKS"
@@ -103,7 +118,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     unmount_sony_volumes()
-    with bringup.PmcaSenserAdapter(args.pmca_dir) as adapter:
+    with bringup.PmcaSenserAdapter(
+        args.pmca_dir,
+        check_hasp=(args.target != "rx100m1"),
+        m1_terminal=(args.target == "rx100m1"),
+    ) as adapter:
         if args.uninstall_persist:
             print("--- Uninstalling cold-boot persistence & restoring stock ---")
             print(adapter.runShellCommand("/tmp/rx100_isp_test stop 2>/dev/null || true"))
@@ -145,10 +164,15 @@ def main(argv: list[str] | None = None) -> int:
         adapter.writeFile("/tmp/rx100_isp_test", bin_path.read_bytes())
 
         if not args.skip_looks and looks_dir.is_dir():
-            blooks = sorted(looks_dir.glob("*.blook"))
+            # Ignore macOS AppleDouble/resource-fork files (._name.blook) that can
+            # appear when a build tree is copied through a tar/VM boundary.
+            blooks = sorted(
+                p for p in looks_dir.glob("*.blook") if not p.name.startswith(".")
+            )
             if blooks:
                 print(f"--- Uploading {len(blooks)} film look presets to /tmp/LOOKS ---")
                 adapter.runShellCommand("mkdir -p /tmp/LOOKS")
+                adapter.runShellCommand("rm -f /tmp/LOOKS/._*")
                 for p in blooks:
                     adapter.writeFile(f"/tmp/LOOKS/{p.name}", p.read_bytes())
                 adapter.runShellCommand("sync")

@@ -280,9 +280,12 @@ def check_shell(client: SenserClient) -> dict:
 class PmcaSenserAdapter:
     """Live USB adapter around ma1co/Sony-PMCA-RE's SonySenserCamera."""
 
-    def __init__(self, pmca_dir: pathlib.Path, timeout_ms: int = 30000):
+    def __init__(self, pmca_dir: pathlib.Path, timeout_ms: int = 30000,
+                 check_hasp: bool = True, m1_terminal: bool = False):
         self.pmca_dir = pmca_dir
         self.timeout_ms = timeout_ms
+        self.check_hasp = check_hasp
+        self.m1_terminal = m1_terminal
         self._ctx = None
         self._auth = None
         self._cam = None
@@ -350,7 +353,12 @@ class PmcaSenserAdapter:
         self._auth.authenticate()
         self._dev = dev
         self._cam = SonySenserCamera(dev)
-        self._cam.readHasp()
+        # readHasp() is a second authentication/readiness check on RX100M2, but
+        # original RX100 v1.00 rejects this product-info command with status 128
+        # after successful SonySenserAuthDevice authentication. It is not needed
+        # for file, memory, or terminal operations.
+        if self.check_hasp:
+            self._cam.readHasp()
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -380,8 +388,24 @@ class PmcaSenserAdapter:
         return buf.getvalue()
 
     def runShellCommand(self, command: str) -> str:
-        self._cam.setTerminalEnable(False)
-        self._cam.setTerminalEnable(True)
+        if self.m1_terminal:
+            # RX100 v1.00 rejects ProductInfo command 0x00F1 ("term change")
+            # with status 128. The AdjustControl (0x601, 0x1F) half is enough
+            # to attach the service tty on that firmware.
+            self._cam._sendAdjustControlPacket(0x601, 0x1F, b"\x02")
+            ready_until = time.time() + 4.0
+            heard = bytearray()
+            while time.time() < ready_until:
+                chunk = self._dev.readTerminal()
+                if chunk:
+                    heard.extend(chunk)
+                    if b"# " in heard:
+                        break
+                else:
+                    time.sleep(0.05)
+        else:
+            self._cam.setTerminalEnable(False)
+            self._cam.setTerminalEnable(True)
         try:
             marker = "__BL_DONE__"
             # Split marker with empty quotes so ash's command echo doesn't trip the terminator
@@ -401,7 +425,10 @@ class PmcaSenserAdapter:
             return buf.decode("utf-8", errors="replace")
         finally:
             try:
-                self._cam.setTerminalEnable(False)
+                if self.m1_terminal:
+                    self._cam._sendAdjustControlPacket(0x601, 0x1F, b"\x00")
+                else:
+                    self._cam.setTerminalEnable(False)
             except Exception:
                 pass
 

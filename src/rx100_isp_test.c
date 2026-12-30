@@ -111,8 +111,11 @@ static int do_probe_ddr(int out, uint32_t avcam_pa, int states[ISP_BLK_COUNT]) {
     tiny_puthex_fd(out, avcam_pa);
     tiny_puts_fd(out, "\n");
     if (!avcam_pa_in_bounds(avcam_pa)) {
-        tiny_puts_fd(out, "ERROR: avcam_pa must be 4KB-aligned with the image inside memrsv "
-                          "[0x82D90000..0x83D84000]\n");
+        tiny_puts_fd(out, "ERROR: avcam_pa must be 4KB-aligned with the image inside memrsv [");
+        tiny_puthex_fd(out, RX100_MEMRSV_START);
+        tiny_puts_fd(out, "..");
+        tiny_puthex_fd(out, RX100_MEMRSV_END);
+        tiny_puts_fd(out, "]\n");
         return 2;
     }
     int fd = (int)sys_open("/dev/mem", SYS_O_RDONLY | SYS_O_SYNC, 0);
@@ -128,7 +131,7 @@ static int do_probe_ddr(int out, uint32_t avcam_pa, int states[ISP_BLK_COUNT]) {
     for (int i = 0; i < ISP_BLK_COUNT; i++) {
         tiny_puts_fd(out, "  ");
         tiny_puts_fd(out, names[i]);
-        tiny_puts_fd(out, states[i] == 0   ? ": OK (stock v1.10 32B sig)\n"
+        tiny_puts_fd(out, states[i] == 0   ? ": OK (stock target 32B sig)\n"
                         : states[i] == 1   ? ": OK (patched bx lr)\n"
                         : states[i] == -10 ? ": MMAP FAILED\n"
                         : states[i] == -20 ? ": SKIPPED (no ORIL)\n"
@@ -1598,6 +1601,161 @@ static int do_watch(uint32_t pa) {
     return 0;
 }
 
+/* Live button-state diagnostic. Prints raw state_arr[+8] values and normalized
+ * nav bits so model-specific idle sentinels/key maps can be checked safely. */
+static int do_input_state(uint32_t seconds) {
+    static const char *const slot_names[KSLOT_COUNT] = {
+        "delete", "5way", "fn", "play", "menu", "s1", "s2", "movie", "usb",
+        "up", "down", "left", "right", "enter", "disp", "up_bi", "down_bi",
+        "left_bi", "right_bi", "enter_bi", "wheel", "wheel_l", "wheel_r",
+        "kuru_l", "kuru_r", "ring", "ring_l", "ring_r"
+    };
+    struct rx100_input_ctx ctx;
+    int rc = rx100_input_open(&ctx);
+    tiny_puts_fd(1, "input-state rc=");
+    tiny_putdec_fd(1, (uint32_t)(rc < 0 ? -rc : rc));
+    tiny_puts_fd(1, "\n");
+    if (rc != 0) return 1;
+    tiny_puts_fd(1, "im.elf PID="); tiny_putdec_fd(1, ctx.im_pid);
+    tiny_puts_fd(1, " libObj="); tiny_puthex_fd(1, ctx.libobj_base);
+    tiny_puts_fd(1, " fb0="); tiny_puthex_fd(1, ctx.fb_pa[0]);
+    tiny_puts_fd(1, " fb1="); tiny_puthex_fd(1, ctx.fb_pa[1]);
+    tiny_puts_fd(1, "\n");
+
+    uint32_t prev[KSLOT_COUNT];
+    for (int k = 0; k < KSLOT_COUNT; k++) prev[k] = 0xDEADBEEFu;
+    uint32_t prev_nav = 0xDEADBEEFu;
+    uint32_t samples = seconds * 100u;
+    for (uint32_t t = 0; t <= samples; t++) {
+        uint32_t nav = rx100_input_read_nav(&ctx);
+        int changed = (t == 0u || nav != prev_nav);
+        if (!changed) {
+            for (int k = 0; k < KSLOT_COUNT; k++) {
+                if (ctx.key_st2_ptr[k] && *ctx.key_st2_ptr[k] != prev[k]) {
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+        if (changed) {
+            tiny_puts_fd(1, "t="); tiny_putdec_fd(1, t);
+            tiny_puts_fd(1, " nav="); tiny_puthex_fd(1, nav);
+            tiny_puts_fd(1, "\n");
+            for (int k = 0; k < KSLOT_COUNT; k++) {
+                uint32_t v = ctx.key_st2_ptr[k] ? *ctx.key_st2_ptr[k] : 0u;
+                if (t == 0u || v != prev[k]) {
+                    tiny_puts_fd(1, "  "); tiny_puts_fd(1, slot_names[k]);
+                    tiny_puts_fd(1, " code="); tiny_puthex_fd(1, KSLOT_CODES[k]);
+                    tiny_puts_fd(1, " st="); tiny_puthex_fd(1, v);
+                    tiny_puts_fd(1, " inh=");
+                    tiny_putdec_fd(1, ctx.key_inh_ptr[k] ? (uint32_t)*ctx.key_inh_ptr[k] : 0u);
+                    tiny_puts_fd(1, "\n");
+                }
+                prev[k] = v;
+            }
+            prev_nav = nav;
+        }
+        if (t != samples) sys_sleep_ms(10u);
+    }
+    rx100_input_close(&ctx);
+    return 0;
+}
+
+/* Enumerate InfraInput descriptors in the 0x10000000 "other control" range. */
+static int do_input_codes(void) {
+    struct rx100_input_ctx ctx;
+    int rc = rx100_input_open(&ctx);
+    tiny_puts_fd(1, "input-codes rc="); tiny_putdec_fd(1, (uint32_t)(rc < 0 ? -rc : rc));
+    tiny_puts_fd(1, " num_keys="); tiny_putdec_fd(1, ctx.num_keys);
+    tiny_puts_fd(1, "\n");
+    if (rc != 0) return 1;
+    for (uint32_t i = 0; i < ctx.num_keys; i++) {
+        uint32_t code = 0u;
+        uint32_t cpa = pm_va_to_pa(ctx.pm_fd, ctx.desc_va + i * 0x30u + 0x08u);
+        if (pa_read_u32_tmp(ctx.mem_fd, cpa, &code) != 0) continue;
+        if ((code & 0xF0000000u) != 0x10000000u) continue;
+        tiny_puts_fd(1, "i="); tiny_putdec_fd(1, i);
+        tiny_puts_fd(1, " code="); tiny_puthex_fd(1, code);
+        for (uint32_t w = 0; w < 12u; w++) {
+            uint32_t v = 0u;
+            uint32_t pa = pm_va_to_pa(ctx.pm_fd, ctx.desc_va + i * 0x30u + w * 4u);
+            (void)pa_read_u32_tmp(ctx.mem_fd, pa, &v);
+            tiny_puts_fd(1, w ? " " : " d0="); tiny_puthex_fd(1, v);
+        }
+        tiny_puts_fd(1, "\n");
+    }
+    rx100_input_close(&ctx);
+    return 0;
+}
+
+/* Time-stamped watch of every 0x10xxxxxx InfraInput slot for HUD direction debugging. */
+static int do_input_highwatch(uint32_t seconds) {
+    enum { MAX_WATCH = 80 };
+    static volatile uint32_t *watch_ptr[MAX_WATCH];
+    static uint32_t watch_code[MAX_WATCH];
+    static uint32_t watch_prev[MAX_WATCH];
+    struct rx100_input_ctx ctx;
+    int rc = rx100_input_open(&ctx);
+    tiny_puts_fd(1, "input-highwatch rc=");
+    tiny_putdec_fd(1, (uint32_t)(rc < 0 ? -rc : rc));
+    tiny_puts_fd(1, "\n");
+    if (rc != 0) return 1;
+    int n = 0;
+    for (uint32_t i = 0; i < ctx.num_keys && n < MAX_WATCH; i++) {
+        uint32_t code = 0u;
+        uint32_t cpa = pm_va_to_pa(ctx.pm_fd, ctx.desc_va + i * 0x30u + 0x08u);
+        if (pa_read_u32_tmp(ctx.mem_fd, cpa, &code) != 0) continue;
+        if ((code & 0xF0000000u) != 0x10000000u) continue;
+        uint32_t va = ctx.state_va + i * 0x24u + 0x08u;
+        uint32_t pa = pm_va_to_pa(ctx.pm_fd, va);
+        volatile uint32_t *p = pa ? (volatile uint32_t *)map_vipt_page(&ctx, va, pa) : 0;
+        if (!p) continue;
+        watch_ptr[n] = p;
+        watch_code[n] = code;
+        watch_prev[n] = *p;
+        n++;
+    }
+    tiny_puts_fd(1, "watching="); tiny_putdec_fd(1, (uint32_t)n);
+    tiny_puts_fd(1, " ticks="); tiny_putdec_fd(1, seconds * 50u);
+    tiny_puts_fd(1, "\n");
+    uint32_t samples = seconds * 50u;
+    for (uint32_t t = 0; t <= samples; t++) {
+        for (int j = 0; j < n; j++) {
+            uint32_t v = *watch_ptr[j];
+            uint32_t norm = (v == 0xFFFFFFFFu || v == 0x7FFFFFFFu) ? 0u : v;
+            uint32_t prev_norm = (watch_prev[j] == 0xFFFFFFFFu ||
+                                  watch_prev[j] == 0x7FFFFFFFu) ? 0u : watch_prev[j];
+            if (norm != prev_norm) {
+                tiny_puts_fd(1, "t="); tiny_putdec_fd(1, t);
+                tiny_puts_fd(1, " code="); tiny_puthex_fd(1, watch_code[j]);
+                tiny_puts_fd(1, " st="); tiny_puthex_fd(1, v);
+                tiny_puts_fd(1, "\n");
+            }
+            watch_prev[j] = v;
+        }
+        if (t != samples) sys_sleep_ms(20u);
+    }
+    rx100_input_close(&ctx);
+    return 0;
+}
+
+static int do_input_highwatch_bg(uint32_t seconds) {
+    long pid = sys_fork();
+    if (pid < 0) return 1;
+    if (pid > 0) return 0; /* shell prompt can return; watcher survives service teardown */
+    (void)sys_setsid();
+    int fd = (int)sys_open("/tmp/m1_highwatch.log",
+                           SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, 0644);
+    if (fd >= 0) {
+        (void)sys_dup2(fd, 1);
+        (void)sys_dup2(fd, 2);
+        if (fd > 2) sys_close(fd);
+    }
+    (void)do_input_highwatch(seconds);
+    sys_exit_group(0);
+    return 0;
+}
+
 static int usage(const char *err) {
     if (err) {
         tiny_puts_fd(2, "ERROR: ");
@@ -1614,6 +1772,10 @@ static int usage(const char *err) {
         "  rx100_isp_test hud        [avcam_pa_hex]\n"
         "  rx100_isp_test hud-boot   [avcam_pa_hex]\n"
         "  rx100_isp_test stop       [avcam_pa_hex]\n"
+        "  rx100_isp_test input-state [seconds_0..30]\n"
+        "  rx100_isp_test input-codes\n"
+        "  rx100_isp_test input-highwatch [seconds_0..600]\n"
+        "  rx100_isp_test input-highwatch-bg [seconds_0..600]\n"
         "  rx100_isp_test run-detached-noop <delay_s> <duration_s>\n"
         "  rx100_isp_test run-detached <file.blook> <delay_s> <duration_s> [avcam_pa_hex]\n");
     return 1;
@@ -1627,7 +1789,7 @@ static int parse_times(char **argv, uint32_t *delay, uint32_t *duration) {
 int main_c(int argc, char **argv) {
     if (argc < 2) return usage(0);
     const char *cmd = argv[1];
-    uint32_t pa = RX100M2_AVCAM_DEFAULT_PA;
+    uint32_t pa = RX100_AVCAM_DEFAULT_PA;
     uint32_t delay = 0, duration = 0;
 
     /* Index of the optional trailing [avcam_pa_hex]; 0 = command does not take one */
@@ -1653,6 +1815,28 @@ int main_c(int argc, char **argv) {
     if (str_eq(cmd, "hud"))        return do_hud(pa, 0);
     if (str_eq(cmd, "hud-boot"))   return do_hud(pa, 1);
     if (str_eq(cmd, "stop"))       return do_stop(pa);
+    if (str_eq(cmd, "input-state")) {
+        uint32_t secs = 1u;
+        if (argc > 3) return usage("too many arguments");
+        if (argc == 3 && parse_uint(argv[2], 10u, &secs) != 0) return usage("bad seconds");
+        if (secs > 30u) return usage("seconds must be 0..30");
+        return do_input_state(secs);
+    }
+    if (str_eq(cmd, "input-codes")) return do_input_codes();
+    if (str_eq(cmd, "input-highwatch")) {
+        uint32_t secs = 10u;
+        if (argc > 3) return usage("too many arguments");
+        if (argc == 3 && parse_uint(argv[2], 10u, &secs) != 0) return usage("bad seconds");
+        if (secs > 600u) return usage("seconds must be 0..600");
+        return do_input_highwatch(secs);
+    }
+    if (str_eq(cmd, "input-highwatch-bg")) {
+        uint32_t secs = 600u;
+        if (argc > 3) return usage("too many arguments");
+        if (argc == 3 && parse_uint(argv[2], 10u, &secs) != 0) return usage("bad seconds");
+        if (secs > 600u) return usage("seconds must be 0..600");
+        return do_input_highwatch_bg(secs);
+    }
     if (str_eq(cmd, "run-detached-noop")) {
         if (argc != 4 || !parse_times(&argv[2], &delay, &duration)) {
             return usage("need <delay_s 0..3600> <duration_s 1..3600>");

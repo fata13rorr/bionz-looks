@@ -1,11 +1,22 @@
 ZIG      ?= zig
 PYTHON   ?= python3
+TARGET   ?= rx100m2
 ARM_TGT  := arm-linux-musleabi
 ARM_CPU  := mpcorenovfp
-CFLAGS   := -Os -ffreestanding -fno-builtin -Wall -Wextra -Werror \
-            -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -Iinclude
 
-BUILD_DIR := build
+ifeq ($(TARGET),rx100m1)
+  TARGET_CPPFLAGS := -DRX100_TARGET_M1=1
+  BUILD_DIR := build-rx100m1
+else ifeq ($(TARGET),rx100m2)
+  TARGET_CPPFLAGS :=
+  BUILD_DIR := build
+else
+  $(error Unsupported TARGET '$(TARGET)'; use rx100m1 or rx100m2)
+endif
+
+CFLAGS   := -Os -ffreestanding -fno-builtin -Wall -Wextra -Werror \
+            -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
+            $(TARGET_CPPFLAGS) -Iinclude
 
 .PHONY: all clean test presets verify-elf
 

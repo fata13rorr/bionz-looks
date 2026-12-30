@@ -77,8 +77,8 @@ static inline void devmem_close_region(struct devmem_region *r) {
 
 static inline int avcam_pa_in_bounds(uint32_t avcam_pa) {
     if ((avcam_pa & (PAGE_SIZE_4K - 1u)) != 0u) return 0;
-    if (avcam_pa < RX100M2_MEMRSV_START) return 0;
-    if (avcam_pa > RX100M2_MEMRSV_END - RX100M2_AVCAM_SIZE) return 0;
+    if (avcam_pa < RX100_MEMRSV_START) return 0;
+    if (avcam_pa > RX100_MEMRSV_END - RX100_AVCAM_SIZE) return 0;
     return 1;
 }
 
@@ -149,8 +149,8 @@ static inline int set_writer_patched(volatile uint8_t *code, const uint8_t expec
 #define ISP_ALL_BLOCKS 0xFu
 
 static const uint32_t ISP_WRITER_OFFS[ISP_BLK_COUNT] = {
-    RX100M2_OFF_GAMMA_WRITER, RX100M2_OFF_MAT_MAIN_WRITER,
-    RX100M2_OFF_MAT_LV_WRITER, RX100M2_OFF_LUT3D_WRITER
+    RX100_OFF_GAMMA_WRITER, RX100_OFF_MAT_MAIN_WRITER,
+    RX100_OFF_MAT_LV_WRITER, RX100_OFF_LUT3D_WRITER
 };
 
 static inline const uint8_t *isp_writer_sig(int blk) {
@@ -176,7 +176,7 @@ static inline int isp_verify_oril(int mem_fd, uint32_t avcam_pa) {
     if (devmem_open_region(mem_fd, avcam_pa, 16u, 0, &r) != 0) return -2;
     uint32_t magic = ((const volatile uint32_t *)r.ptr)[1];
     devmem_close_region(&r);
-    return (magic == RX100M2_ORIL_MAGIC) ? 0 : -3;
+    return (magic == RX100_ORIL_MAGIC) ? 0 : -3;
 }
 
 /* Read-only signature check for all 4 ISP writer functions */
@@ -470,7 +470,7 @@ static inline int isp_map_writers(int fd, uint32_t avcam_pa, int writable,
         else if (st == 1) *out_patched |= 1u << i;
     }
     if (rc == ISP_OK) {
-        if (devmem_open_region(fd, avcam_pa + RX100M2_OFF_LUT3D_CTRL_WRITER, WRITER_SIG_LEN, writable, lut_ctrl_rw) != 0) {
+        if (devmem_open_region(fd, avcam_pa + RX100_OFF_LUT3D_CTRL_WRITER, WRITER_SIG_LEN, writable, lut_ctrl_rw) != 0) {
             rc = ISP_ERR_MAP_DDR;
         } else {
             int st = check_writer_sig32(lut_ctrl_rw->ptr, SIG_LUT3D_CTRL_WRITER);

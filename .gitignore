@@ -12,6 +12,8 @@ fwtool/
 
 # Build artifacts
 build/
+build-*/
+.zig-cache*/
 *.o
 *.so
 rx100_isp_test

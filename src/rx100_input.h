@@ -23,7 +23,16 @@
 #include <stdint.h>
 #include "linux_eabi_sys.h"
 
+#if defined(RX100_TARGET_M1)
+/*
+ * DSC-RX100 v1.00 libObj.so: InfraInput::GetInstance() builds its static
+ * pointer from PC-relative literal @0x815B8A + 0x7690A6 = libObj + 0xF7EC30.
+ * (v1.10's M1 libObj differs: libObj + 0xF7D65C.)
+ */
+#define LIBOBJ_INFRAINPUT_OFF   0x00F7EC30u
+#else
 #define LIBOBJ_INFRAINPUT_OFF   0x00FBB9A0u
+#endif
 
 /* Verified live RX100 II physical key codes */
 #define KEY_TACT_UP             0x00000003u
@@ -145,6 +154,10 @@ struct rx100_input_ctx {
     int mem_fd;
     uint32_t im_pid;
     uint32_t libobj_base;
+    uint32_t inst_va;
+    uint32_t desc_va;
+    uint32_t num_keys;
+    uint32_t state_va;
     uint32_t fb_pa[2];
     struct vipt_page pages[MAX_CACHED_PAGES];
     int page_count;
@@ -343,6 +356,10 @@ static inline int rx100_input_open(struct rx100_input_ctx *ctx) {
     ctx->mem_fd = -1;
     ctx->im_pid = 0u;
     ctx->libobj_base = 0u;
+    ctx->inst_va = 0u;
+    ctx->desc_va = 0u;
+    ctx->num_keys = 0u;
+    ctx->state_va = 0u;
     ctx->fb_pa[0] = 0u;
     ctx->fb_pa[1] = 0u;
     ctx->page_count = 0;
@@ -366,12 +383,16 @@ static inline int rx100_input_open(struct rx100_input_ctx *ctx) {
     uint32_t inst_pa = pm_va_to_pa(ctx->pm_fd, ctx->libobj_base + LIBOBJ_INFRAINPUT_OFF);
     uint32_t inst_va = 0u;
     if (pa_read_u32_tmp(ctx->mem_fd, inst_pa, &inst_va) != 0 || inst_va < 0x40000000u) return -4;
+    ctx->inst_va = inst_va;
 
     uint32_t desc_va = 0u, num_keys = 0u, state_va = 0u;
     if (pa_read_u32_tmp(ctx->mem_fd, pm_va_to_pa(ctx->pm_fd, inst_va + 0x18u), &desc_va) != 0) return -5;
     if (pa_read_u32_tmp(ctx->mem_fd, pm_va_to_pa(ctx->pm_fd, inst_va + 0x1Cu), &num_keys) != 0) return -5;
     if (pa_read_u32_tmp(ctx->mem_fd, pm_va_to_pa(ctx->pm_fd, inst_va + 0x24u), &state_va) != 0) return -5;
     if (num_keys == 0u || num_keys > 1024u) return -6;
+    ctx->desc_va = desc_va;
+    ctx->num_keys = num_keys;
+    ctx->state_va = state_va;
 
     /* Map InfraInput* + 0x44 (ilog_play) ONLY so release_all can clear any stuck flag */
     uint32_t ilog_va = inst_va + 0x44u;
@@ -406,7 +427,20 @@ static inline int rx100_input_open(struct rx100_input_ctx *ctx) {
 static inline uint32_t rx100_input_status(const struct rx100_input_ctx *ctx, int kslot) {
     if (kslot < 0 || kslot >= KSLOT_COUNT || !ctx->key_st2_ptr[kslot]) return 0u;
     uint32_t st2 = *ctx->key_st2_ptr[kslot];
-    if (st2 == 0x7FFFFFFFu) return 0u;
+    /*
+     * DSC-RX100M2 uses 0x7FFFFFFF as the released sentinel; original RX100
+     * v1.00 uses 0xFFFFFFFF for directional/wheel keys (live input-state
+     * diagnostic: all 19 direction/enter/wheel/ring slots idle at FFFFFFFF,
+     * while Delete/5-way and other tactile keys idle at 0). Both are "no
+     * event", not held key bitmasks. Without this, nav reads as 0x1F,
+     * auto-repeat scrolls the picker, and the OK edge never fires.
+     *
+     * IMPORTANT: do not discard all high-bit statuses. The M1 rear wheel
+     * reports +24 (0x18) for down and -24 (0xFFFFFFE8) for up. Only the exact
+     * sentinels are idle; exact signed checks below decode the negative value
+     * as the opposite rotary direction.
+     */
+    if (st2 == 0x7FFFFFFFu || st2 == 0xFFFFFFFFu) return 0u;
     return st2;
 }
 
@@ -474,7 +508,9 @@ static inline uint32_t rx100_input_consume_slot(struct rx100_input_ctx *ctx, int
     if (kslot < 0 || kslot >= KSLOT_COUNT || !ctx->key_st2_ptr[kslot]) return 0u;
     volatile uint32_t *p = ctx->key_st2_ptr[kslot];
     uint32_t st = *p;
-    if (st == 0u || st >= 0x7FFFFFFCu) return 0u;
+    /* Only these exact sentinels are idle. M1's up-wheel status is
+     * 0xFFFFFFE8 (-24); discarding high-bit statuses loses one direction. */
+    if (st == 0u || st == 0x7FFFFFFFu || st == 0xFFFFFFFFu) return 0u;
     /* Safely read sibling sub_key_code (+0x04) & ex_info (+0x0C) when on the same 4KB page */
     uintptr_t addr = (uintptr_t)p;
     if (out_sub && (addr & 0xFFFu) >= 4u)       *out_sub = *(p - 1);

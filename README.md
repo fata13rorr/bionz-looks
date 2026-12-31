@@ -154,6 +154,23 @@ sudo ../.pmca-venv/bin/python tools/deploy_hud.py --target rx100m1 --pmca-dir ..
 sudo ../.pmca-venv/bin/python tools/deploy_hud.py --target rx100m1_v110 --pmca-dir ../Sony-PMCA-RE --skip-looks
 ```
 
+### Linux one-click reload after a battery swap
+On a Linux computer, run this from the repository root (or double-click it in a
+file manager and choose *Run in Terminal*):
+```bash
+./reload_looks.sh
+```
+It is preconfigured for the **original RX100 M1 v1.10** (`rx100m1_v110`). It
+finds or clones `../Sony-PMCA-RE`, creates/reuses the PMCA Python virtualenv,
+builds the target, and runs the one-command USB deploy with sudo only for the
+USB step. After success, unplug USB and use the picker.
+
+If your M1 is still on v1.00, use `./reload_looks.sh rx100m1`; for an RX100 II,
+use `./reload_looks.sh rx100m2`. Extra options after the target are passed to
+`deploy_hud.py` (for example `./reload_looks.sh rx100m1_v110 --skip-looks`).
+The script expects the camera to be ON with **USB Connection → Mass Storage**
+and tells you if it cannot see the camera.
+
 ### Adding Unlimited Custom `.cube` Film Looks via SD Card
 Compile any `.cube` 3D LUT into a 2,144-byte `.blook` file and copy it into a **`LOOKS/`** folder at the root of your SD card:
 ```bash
@@ -243,6 +260,7 @@ Exit codes: `0` ok, `1` usage/environment, `2` DDR or `.blook` verification fail
 
 ```text
 bionz-looks/
+├── reload_looks.sh                  # Linux one-command rebuild + USB reload (M1 v1.10 default)
 ├── docs/
 │   ├── RX100M2_HW_MAP.md           # Verified CXD4132 v1.10 ISP, OSD & InfraInput hardware map
 │   ├── RX100M1_HW_MAP.md           # Original RX100 v1.00/v1.10 verified map (offsets, quirks, wheel)

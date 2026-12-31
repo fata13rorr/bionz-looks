@@ -9,6 +9,7 @@
  * Compile-time targets:
  *   default                    DSC-RX100M2, firmware v1.10
  *   -DRX100_TARGET_M1=1        original DSC-RX100 (M1), firmware v1.00
+ *   ... + -DRX100_TARGET_M1_V110=1   original DSC-RX100 (M1), firmware v1.10
  *
  * The two models share the CXD4132 color blocks and most of av-cam, but the
  * firmware layout is model- and version-specific. The M1 values below were
@@ -26,7 +27,11 @@
 #define RX100_MEMRSV_START        0x82D90000u
 #define RX100_MEMRSV_END          0x83D10000u
 
+#if defined(RX100_TARGET_M1_V110)
+#define RX100_TARGET_NAME         "DSC-RX100 M1 v1.10"
+#else
 #define RX100_TARGET_NAME         "DSC-RX100 M1 v1.00"
+#endif
 #else
 /* Sony DSC-RX100M2 (v1.10) — verified live target. */
 #define RX100_AVCAM_DEFAULT_PA    0x83441000u
@@ -82,7 +87,13 @@ static const struct cxd4132_lut_bank CXD4132_LUT3D_BANKS[8] = {
 };
 
 /* Offsets of av-cam.bin hardware writer functions from av-cam base */
-#if defined(RX100_TARGET_M1)
+#if defined(RX100_TARGET_M1_V110)
+#define RX100_OFF_GAMMA_WRITER         0x0035FD60u /* VA 0xC3790D60 */
+#define RX100_OFF_MAT_MAIN_WRITER      0x00277D1Cu /* VA 0xC36A8D1C */
+#define RX100_OFF_MAT_LV_WRITER        0x00276AB4u /* VA 0xC36A7AB4 */
+#define RX100_OFF_LUT3D_CTRL_WRITER    0x000C1314u /* VA 0xC34F2314 */
+#define RX100_OFF_LUT3D_WRITER         0x000C1380u /* VA 0xC34F2380 */
+#elif defined(RX100_TARGET_M1)
 #define RX100_OFF_GAMMA_WRITER         0x0035FD80u /* VA 0xC3790D80 */
 #define RX100_OFF_MAT_MAIN_WRITER      0x00277D3Cu /* VA 0xC36A8D3C */
 #define RX100_OFF_MAT_LV_WRITER        0x00276AD4u /* VA 0xC36A7AD4 */
@@ -103,12 +114,21 @@ static const struct cxd4132_lut_bank CXD4132_LUT3D_BANKS[8] = {
 #define WRITER_SIG_LEN 32u
 
 #if defined(RX100_TARGET_M1)
+#if defined(RX100_TARGET_M1_V110)
+static const uint8_t SIG_GAMMA_WRITER[WRITER_SIG_LEN] = {
+    0x10, 0xb5, 0x01, 0x68, 0xff, 0x22, 0x04, 0x46,
+    0x07, 0x48, 0x81, 0x32, 0x79, 0xf6, 0x00, 0xfd,
+    0x60, 0x68, 0x06, 0x4c, 0x0e, 0xc8, 0x0e, 0xc4,
+    0x0e, 0xc8, 0x0e, 0xc4, 0x0e, 0xc8, 0x0e, 0xc4,
+};
+#else
 static const uint8_t SIG_GAMMA_WRITER[WRITER_SIG_LEN] = {
     0x10, 0xb5, 0x01, 0x68, 0xff, 0x22, 0x04, 0x46,
     0x07, 0x48, 0x81, 0x32, 0x79, 0xf6, 0xf0, 0xfc,
     0x60, 0x68, 0x06, 0x4c, 0x0e, 0xc8, 0x0e, 0xc4,
     0x0e, 0xc8, 0x0e, 0xc4, 0x0e, 0xc8, 0x0e, 0xc4,
 };
+#endif
 
 static const uint8_t SIG_MAT_MAIN_WRITER[WRITER_SIG_LEN] = {
     0x11, 0x49, 0x02, 0x78, 0x0a, 0x60, 0x42, 0x78,
@@ -132,7 +152,7 @@ static const uint8_t SIG_LUT3D_CTRL_WRITER[WRITER_SIG_LEN] = {
 };
 
 /*
- * M1 v1.00's 3D-LUT change entry (VA 0xC34F2380). It sets WEN and uses the
+ * M1's 3D-LUT change entry (VA 0xC34F2380, same in v1.00 and v1.10). It sets WEN and uses the
  * same bank-address table as the M2 writer. Bundled presets do not set
  * BLOOK_HAS_LUT3D; this signature is checked during snapshot validation and
  * only patched for an explicit 3D-LUT look (experimental on M1).

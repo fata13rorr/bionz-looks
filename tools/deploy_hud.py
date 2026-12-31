@@ -56,13 +56,13 @@ def main(argv: list[str] | None = None) -> int:
         "--build-dir",
         type=Path,
         default=None,
-        help="Path to bionz-looks build directory (default: build/ or build-rx100m1/)",
+        help="Path to bionz-looks build directory (default: build/ or build-rx100m1*/)",
     )
     ap.add_argument(
         "--target",
-        choices=("rx100m2", "rx100m1"),
+        choices=("rx100m2", "rx100m1", "rx100m1_v110"),
         default="rx100m2",
-        help="Camera target (default: rx100m2; original DSC-RX100 v1.00 uses rx100m1)",
+        help="Camera target (default: rx100m2; original DSC-RX100 v1.00 uses rx100m1, v1.10 uses rx100m1_v110)",
     )
     ap.add_argument(
         "--mode",
@@ -100,9 +100,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.build_dir is None:
         args.build_dir = REPO_DIR / (
-            "build-rx100m1" if args.target == "rx100m1" else "build"
+            "build" if args.target == "rx100m2" else f"build-{args.target}"
         )
-    if args.install_persist and args.target == "rx100m1":
+    m1_target = args.target in ("rx100m1", "rx100m1_v110")
+    if args.install_persist and m1_target:
         print("ERROR: --install-persist is not verified for RX100 M1; use RAM-only deploy.",
               file=sys.stderr)
         return 1
@@ -120,8 +121,8 @@ def main(argv: list[str] | None = None) -> int:
     unmount_sony_volumes()
     with bringup.PmcaSenserAdapter(
         args.pmca_dir,
-        check_hasp=(args.target != "rx100m1"),
-        m1_terminal=(args.target == "rx100m1"),
+        check_hasp=not m1_target,
+        m1_terminal=m1_target,
     ) as adapter:
         if args.uninstall_persist:
             print("--- Uninstalling cold-boot persistence & restoring stock ---")

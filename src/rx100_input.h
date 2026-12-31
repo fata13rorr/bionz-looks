@@ -23,7 +23,14 @@
 #include <stdint.h>
 #include "linux_eabi_sys.h"
 
-#if defined(RX100_TARGET_M1)
+#if defined(RX100_TARGET_M1_V110)
+/*
+ * DSC-RX100 M1 v1.10 libObj.so: InfraInput::GetInstance() resolves its
+ * singleton through the PC-relative literal at 0x768014 (+0x8156AE from PC
+ * 0x767FAE) = libObj + 0xF7D65C.
+ */
+#define LIBOBJ_INFRAINPUT_OFF   0x00F7D65Cu
+#elif defined(RX100_TARGET_M1)
 /*
  * DSC-RX100 v1.00 libObj.so: InfraInput::GetInstance() builds its static
  * pointer from PC-relative literal @0x815B8A + 0x7690A6 = libObj + 0xF7EC30.

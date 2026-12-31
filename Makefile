@@ -7,11 +7,14 @@ ARM_CPU  := mpcorenovfp
 ifeq ($(TARGET),rx100m1)
   TARGET_CPPFLAGS := -DRX100_TARGET_M1=1
   BUILD_DIR := build-rx100m1
+else ifeq ($(TARGET),rx100m1_v110)
+  TARGET_CPPFLAGS := -DRX100_TARGET_M1=1 -DRX100_TARGET_M1_V110=1
+  BUILD_DIR := build-rx100m1_v110
 else ifeq ($(TARGET),rx100m2)
   TARGET_CPPFLAGS :=
   BUILD_DIR := build
 else
-  $(error Unsupported TARGET '$(TARGET)'; use rx100m1 or rx100m2)
+  $(error Unsupported TARGET '$(TARGET)'; use rx100m1, rx100m1_v110 or rx100m2)
 endif
 
 CFLAGS   := -Os -ffreestanding -fno-builtin -Wall -Wextra -Werror \

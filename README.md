@@ -1,13 +1,16 @@
 # bionz-looks
 
-In-camera Fujifilm/Kodak/Leica/Ricoh film simulations, custom on-screen HUD & 22-look Film Picker menu, and custom `.cube` LUT compiler for **Sony CXD4132 (BIONZ)** cameras — **verified live on Sony Cyber-shot DSC-RX100 II (`DSC-RX100M2`, firmware v1.10)**.
+In-camera Fujifilm/Kodak/Leica/Ricoh film simulations, custom on-screen HUD & 22-look Film Picker menu, and custom `.cube` LUT compiler for **Sony CXD4132 (BIONZ)** cameras — **verified live on Sony Cyber-shot DSC-RX100 II (`DSC-RX100M2`, firmware v1.10) and the original DSC-RX100 (M1, firmware v1.00 and v1.10)**.
 
-> **Original RX100 (M1, firmware v1.00) is also supported and live-verified.**
-> Build with `make TARGET=rx100m1`, then deploy with `--target rx100m1`. See the
-> [RX100 M1 hardware map](docs/RX100M1_HW_MAP.md) for its separate offsets,
-> service-mode quirks, and signed rear-wheel event details. M1 support covers the
-> HUD/picker and all 21 bundled presets; cold-boot persistence, `watch`, and custom
-> 3D-LUT looks are not hardware-verified on M1.
+> **Original RX100 (M1) is also supported and live-verified on both firmware versions.**
+> - v1.00: `make TARGET=rx100m1`, deploy with `--target rx100m1`
+> - v1.10: `make TARGET=rx100m1_v110`, deploy with `--target rx100m1_v110`
+>
+> See the [RX100 M1 hardware map](docs/RX100M1_HW_MAP.md) for its separate
+> offsets, service-mode quirks, signed rear-wheel event details, and warm-wake
+> gamma-layout behavior. M1 support covers the HUD/picker and all 21 bundled
+> presets; cold-boot persistence, `watch`, and custom 3D-LUT looks are not
+> hardware-verified on M1.
 
 > **Status: Verified Live on Hardware (Live View LCD + 20MP JPEGs, `bad=0`).**
 > **Zero Brick Risk (100% RAM-Only):** `rx100_isp_test` never writes to `/system`, `/usr`, or `/setting`. All ISP register patches, OSD overlays, and button hooks live strictly in RAM. **To undo everything and return 100% to factory stock at any time, pull the battery for ~10 seconds** (note: the power switch may only warm-suspend via `warm.mode=2`).
@@ -74,7 +77,7 @@ All 18 color looks + 3 B&W looks combine a calibrated 9-segment Gamma curve and 
 - **3×3 Q10 Color Matrix** — Stills/Main (`0xF401550C`) & Live View (`0xF401C308`), supporting both direct calibrated matrices and `look × stock` composition
 - **405-point (`5×9×9`) 8-bank Hardware 3D LUT SRAM** (`0xF4017000..0xF4017800`, `0x654` bytes, write-enable `0xF4015D40`, packed `dY[22:16] | dCb[14:8] | dCr[6:0]`)
 - **Atomic 16-bit Thumb Writer Patching (`0x4770` `bx lr`)** with 32-byte writer signatures, `ORIL` header verification, pre-mapped rollback, fresh stock SRAM snapshotting, multi-CPU cache flush, and full post-write readback of every word
-- **Direct OSD & VIPT-Coherent Input Engine:** Double-buffered `640×480` `RGBA4444` `/dev/stream` overlay (`0x866F0000`, `0x86786000`) + ARM11 MPCore VIPT cache-color-matched `InfraInput` per-key inhibit (M2 `libObj.so + 0x00FBB9A0`; M1 v1.00 `+ 0x00F7EC30`)
+- **Direct OSD & VIPT-Coherent Input Engine:** Double-buffered `640×480` `RGBA4444` `/dev/stream` overlay (`0x866F0000`, `0x86786000`) + ARM11 MPCore VIPT cache-color-matched `InfraInput` per-key inhibit (M2 `libObj.so + 0x00FBB9A0`; M1 v1.00 `+ 0x00F7EC30`; M1 v1.10 `+ 0x00F7D65C`)
 
 Deep-dive hardware notes: [`docs/RX100M2_HW_MAP.md`](docs/RX100M2_HW_MAP.md) · [`docs/RX100M1_HW_MAP.md`](docs/RX100M1_HW_MAP.md) · [`docs/H10_SOURCE_DESIGN.md`](docs/H10_SOURCE_DESIGN.md) · [`docs/PERSISTENCE_DESIGN.md`](docs/PERSISTENCE_DESIGN.md).
 
@@ -85,7 +88,7 @@ Deep-dive hardware notes: [`docs/RX100M2_HW_MAP.md`](docs/RX100M2_HW_MAP.md) · 
 `bionz-looks` does **not** flash or overwrite your camera's firmware (`/system`, `/usr`, or `/setting` are never modified). Instead, it loads over USB Service Mode into live RAM via [`ma1co/Sony-PMCA-RE`](https://github.com/ma1co/Sony-PMCA-RE), stays active across normal power-off/on cycles (`warm.mode=2`), and **completely resets to factory stock if you pull the battery for ~10 seconds**.
 
 ### Prerequisites
-1. **Camera:** Sony Cyber-shot **DSC-RX100 II (`DSC-RX100M2`)** running official firmware **v1.10** (check `MENU → Setup → Version`; also compatible with v1.00 CamCore offsets, though v1.10 is recommended — official Sony updater can be fetched/verified with `python3 tools/fetch_firmware.py`). The original **DSC-RX100 (M1)** running **v1.00** is also supported via the separate `rx100m1` target.
+1. **Camera:** Sony Cyber-shot **DSC-RX100 II (`DSC-RX100M2`)** running official firmware **v1.10** (check `MENU → Setup → Version`; also compatible with v1.00 CamCore offsets, though v1.10 is recommended — official Sony updater can be fetched/verified with `python3 tools/fetch_firmware.py`). The original **DSC-RX100 (M1)** is also supported: firmware **v1.00** uses target `rx100m1`, firmware **v1.10** uses `rx100m1_v110`.
 2. **Computer (macOS / Linux / Windows):**
    - **Python 3.8+**
    - **[Zig](https://ziglang.org/)** (zero-setup ARMv6 SoftVFP cross-compiler — `brew install zig` on macOS)
@@ -108,8 +111,9 @@ cd bionz-looks
 make          # Cross-compiles ARMv6 binaries, verifies ELF constraints, builds 21 film looks
 make test     # Runs offline compiler, ΔE separation, color-math & optional Unicorn emulation tests
 
-# Original DSC-RX100 (M1) v1.00 target -> build-rx100m1/
+# Original DSC-RX100 (M1) targets -> build-rx100m1/ or build-rx100m1_v110/
 make TARGET=rx100m1
+make TARGET=rx100m1_v110
 ```
 
 ### Step 3 — Prepare the Camera
@@ -126,11 +130,14 @@ sudo ../.pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE
 
 # Original DSC-RX100 (M1) v1.00
 sudo ../.pmca-venv/bin/python tools/deploy_hud.py --target rx100m1 --pmca-dir ../Sony-PMCA-RE
+
+# Original DSC-RX100 (M1) v1.10
+sudo ../.pmca-venv/bin/python tools/deploy_hud.py --target rx100m1_v110 --pmca-dir ../Sony-PMCA-RE
 ```
 What this does (~10–20 seconds):
 1. Cleanly unmounts Sony USB volumes on macOS and opens a temporary USB Service Mode shell via `Sony-PMCA-RE` (never touches firmware flash).
 2. Verifies `av-cam.bin`'s `ORIL` magic and all four 32-byte ISP writer signatures before touching anything.
-3. Uploads `build/rx100_isp_test` (or `build-rx100m1/rx100_isp_test`) and all 21 calibrated `.blook` presets to `/tmp/LOOKS` and calls `sync`.
+3. Uploads `build/rx100_isp_test` (or the selected M1 `build-rx100m1*/rx100_isp_test`) and all 21 calibrated `.blook` presets to `/tmp/LOOKS` and calls `sync`.
 4. Launches the **Custom On-Screen HUD & Film Picker** daemon (`rx100_isp_test hud`) and cleanly unmounts the SD card.
 
 When you see **`Done! Sony SD volumes cleanly unmounted — safe to unplug USB and shoot.`**, unplug the USB cable:
@@ -144,6 +151,7 @@ sudo ../.pmca-venv/bin/python tools/deploy_hud.py --pmca-dir ../Sony-PMCA-RE --s
 
 # M1 version
 sudo ../.pmca-venv/bin/python tools/deploy_hud.py --target rx100m1 --pmca-dir ../Sony-PMCA-RE --skip-looks
+sudo ../.pmca-venv/bin/python tools/deploy_hud.py --target rx100m1_v110 --pmca-dir ../Sony-PMCA-RE --skip-looks
 ```
 
 ### Adding Unlimited Custom `.cube` Film Looks via SD Card
@@ -155,7 +163,8 @@ Every time you **hold `?`** on the camera, `bionz-looks` automatically scans `/m
 
 ### Optional: Permanent Cold-Boot Persistence (Survives Power-Off, Battery Pull & SD Swap)
 > **Original RX100 (M1):** persistence is not hardware-verified; `deploy_hud.py`
-> intentionally refuses `--install-persist` for `--target rx100m1`. Use the
+> intentionally refuses `--install-persist` for `--target rx100m1` and
+> `--target rx100m1_v110`. Use the
 > RAM-only deployment and battery pull for a factory reset.
 
 By default, `deploy_hud.py` runs 100% in RAM (pulling the battery resets to stock). If you want `bionz-looks` to **auto-start automatically on every boot** and remember your last selected look & strength:
@@ -172,8 +181,8 @@ How it works safely (no `LD_PRELOAD`, USB recovery `sen.elf` stays untouched):
   ```
 
 ### Other Modes & Uninstalling / Resetting to Factory Stock
-For M1, add `--target rx100m1` to the commands below. `watch` mode was not tested
-on M1; use the HUD mode there.
+For M1, add `--target rx100m1` (v1.00) or `--target rx100m1_v110` (v1.10) to the
+commands below. `watch` mode was not tested on M1; use the HUD mode there.
 
 - **Use built-in Creative Style menu instead of HUD:**
   ```bash
@@ -236,7 +245,7 @@ Exit codes: `0` ok, `1` usage/environment, `2` DDR or `.blook` verification fail
 bionz-looks/
 ├── docs/
 │   ├── RX100M2_HW_MAP.md           # Verified CXD4132 v1.10 ISP, OSD & InfraInput hardware map
-│   ├── RX100M1_HW_MAP.md           # Original RX100 v1.00 verified map (offsets, quirks, wheel)
+│   ├── RX100M1_HW_MAP.md           # Original RX100 v1.00/v1.10 verified map (offsets, quirks, wheel)
 │   ├── H10_SOURCE_DESIGN.md        # Alternate color paths & DDR source-table parser
 │   └── PERSISTENCE_DESIGN.md       # Why persistent flash hooks are intentionally omitted
 ├── include/

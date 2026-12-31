@@ -777,6 +777,13 @@ static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
         (void)load_best_stock_snap(&g_live_stock);
         rc = isp_take_stock_snapshot(pa, &g_live_stock, &scratch, 0u);
         if (rc == ISP_OK && is_identity_main_matrix(&g_live_stock)) {
+#if defined(RX100_TARGET_M1_V110)
+            /* M1 v1.10's live Standard baseline reads as a diagonal matrix
+             * (off-diagonals zero). It is stable across repeated arms, so
+             * accept it as this firmware's stock baseline instead of waiting
+             * forever for the v1.00/M2 non-diagonal matrix. */
+            tiny_puts_fd(log, "v1.10 diagonal stock accepted\n");
+#else
             /* Cold-boot ISP hasn't loaded real Bayer color matrix yet — use saved Standard stock if valid, else retry */
             if (load_snapshot_file(STOCK_STD_PATH, &g_live_stock) == 0 && !is_identity_main_matrix(&g_live_stock)) {
                 tiny_puts_fd(log, "live mat was identity -> using stock_std\n");
@@ -784,6 +791,7 @@ static int hud_apply_index(int log, uint32_t pa, const struct look_catalog *cat,
                 tiny_puts_fd(log, "live mat still identity -> deferring apply\n");
                 return ISP_ERR_IMPLAUSIBLE;
             }
+#endif
         }
         if (rc == ISP_OK) {
             g_live_stock_valid = 1;
@@ -1043,7 +1051,6 @@ static int do_hud(uint32_t pa, int boot_wait) {
                 }
             }
         }
-
         uint32_t del  = rx100_input_status(&inp, KSLOT_DELETE);
         uint32_t fw   = rx100_input_read_nav(&inp);
         uint32_t play = rx100_input_status(&inp, KSLOT_PLAY);

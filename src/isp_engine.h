@@ -277,7 +277,10 @@ static inline int isp_mmio_map(int fd, uint32_t blocks, int writable, struct isp
     int bad = 0;
     if (blocks & (1u << ISP_BLK_GAMMA)) {
         bad |= devmem_open_region(fd, CXD4132_GAMMA_PA, CXD4132_GAMMA_WORDS * 4u, writable, &m->gam);
-        bad |= devmem_open_region(fd, CXD4132_GAMMA_SEGS_PA, BLOOK_GAMMA_SEG_COUNT * 4u, 0, &m->segs);
+        /* The firmware gamma writer also writes the nine knot counts at
+         * 0xF4015494; map them writable for apply/restore (not for probes). */
+        bad |= devmem_open_region(fd, CXD4132_GAMMA_SEGS_PA,
+                                  BLOOK_GAMMA_SEG_COUNT * 4u, writable, &m->segs);
     }
     if (blocks & (1u << ISP_BLK_MAIN)) {
         bad |= devmem_open_region(fd, CXD4132_MAT_MAIN_PA, CXD4132_MAT_MAIN_WORDS * 4u, writable, &m->mat);
@@ -567,6 +570,12 @@ static inline int isp_restore_stock(uint32_t avcam_pa, const struct isp_snapshot
             if (m.gam.ptr) {
                 volatile uint32_t *g = (volatile uint32_t *)m.gam.ptr;
                 for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) g[i] = snap->gamma[i];
+                if (m.segs.ptr) {
+                    volatile uint32_t *segs = (volatile uint32_t *)m.segs.ptr;
+                    for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) {
+                        segs[i] = snap->gamma_segs[i];
+                    }
+                }
             }
             if (m.mat.ptr) {
                 volatile uint32_t *mat = (volatile uint32_t *)m.mat.ptr;
@@ -778,13 +787,7 @@ static inline int isp_apply_blook_strength(uint32_t avcam_pa, const struct blook
     rc = isp_mmio_map(fd, blocks, 1, &m);
     if (rc != ISP_OK) goto out_writers;
 
-    /* The knot layout decides what the 96 gamma words mean: never overwrite, only compare */
-    if (m.segs.ptr) {
-        const volatile uint32_t *segs = (const volatile uint32_t *)m.segs.ptr;
-        for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) {
-            if (segs[i] != blk->gamma_seg_counts[i]) { rc = ISP_ERR_SEGS; goto out_mmio; }
-        }
-    }
+    /* The knot layout is written alongside the gamma table in step 2. */
 
     /* 1. Patch writers; on failure un-patch them all again (SRAM is still untouched) */
     for (int i = 0; i < ISP_BLK_COUNT; i++) {
@@ -808,6 +811,12 @@ static inline int isp_apply_blook_strength(uint32_t avcam_pa, const struct blook
     if (m.gam.ptr) {
         volatile uint32_t *gam = (volatile uint32_t *)m.gam.ptr;
         for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) gam[i] = eff_gamma[i];
+        if (m.segs.ptr) {
+            volatile uint32_t *segs = (volatile uint32_t *)m.segs.ptr;
+            for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) {
+                segs[i] = blk->gamma_seg_counts[i];
+            }
+        }
     }
     if (m.mat.ptr) {
         volatile uint32_t *mat = (volatile uint32_t *)m.mat.ptr;
@@ -823,6 +832,12 @@ static inline int isp_apply_blook_strength(uint32_t avcam_pa, const struct blook
 
     /* 3. Settle, then compare every word (masked to the bits this block owns) */
     sys_sleep_ms(60u);
+    if (m.segs.ptr && (blocks & (1u << ISP_BLK_GAMMA))) {
+        const volatile uint32_t *segs = (const volatile uint32_t *)m.segs.ptr;
+        for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) {
+            if (segs[i] != blk->gamma_seg_counts[i]) { rc = ISP_ERR_SEGS; goto out_mmio; }
+        }
+    }
     if (m.gam.ptr) {
         const volatile uint32_t *gam = (const volatile uint32_t *)m.gam.ptr;
         for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) {
@@ -955,13 +970,6 @@ static inline int isp_fast_swap_blook_strength(uint32_t avcam_pa, const struct b
     rc = isp_mmio_map(fd, blocks | restore_blocks, 1, &m);
     if (rc != ISP_OK) goto out_writers;
 
-    if (m.segs.ptr && (blocks & (1u << ISP_BLK_GAMMA))) {
-        const volatile uint32_t *segs = (const volatile uint32_t *)m.segs.ptr;
-        for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) {
-            if (segs[i] != blk->gamma_seg_counts[i]) { rc = ISP_ERR_SEGS; goto out_mmio; }
-        }
-    }
-
     /* Patch needed writers, unpatch any blocks not used by the new look */
     for (int i = 0; i < ISP_BLK_COUNT; i++) {
         int want = (blocks & (1u << i)) ? 1 : 0;
@@ -980,7 +988,13 @@ static inline int isp_fast_swap_blook_strength(uint32_t avcam_pa, const struct b
     if (m.gam.ptr) {
         volatile uint32_t *gam = (volatile uint32_t *)m.gam.ptr;
         const uint32_t *src_g = (blocks & (1u << ISP_BLK_GAMMA)) ? eff_gamma : snap->gamma;
+        const uint32_t *src_segs = (blocks & (1u << ISP_BLK_GAMMA))
+            ? blk->gamma_seg_counts : snap->gamma_segs;
         for (uint32_t i = 0; i < CXD4132_GAMMA_WORDS; i++) gam[i] = src_g[i];
+        if (m.segs.ptr) {
+            volatile uint32_t *segs = (volatile uint32_t *)m.segs.ptr;
+            for (uint32_t i = 0; i < BLOOK_GAMMA_SEG_COUNT; i++) segs[i] = src_segs[i];
+        }
     }
     if (m.mat.ptr) {
         volatile uint32_t *mat = (volatile uint32_t *)m.mat.ptr;
